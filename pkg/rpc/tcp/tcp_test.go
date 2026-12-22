@@ -10,10 +10,12 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -68,7 +70,9 @@ func TestFramingRoundTrip(t *testing.T) {
 	client := dialLocal(t, port, ClientTransportConfig{})
 	server := acceptOne(t, st)
 
-	sizes := []int{0, 1, 3, 100, smallFrameMax - 1, smallFrameMax, smallFrameMax + 1, 300 << 10}
+	sizes := []int{0, 1, 3, 100, smallFrameMax - 1, smallFrameMax, smallFrameMax + 1,
+		initialBodyAlloc - 1, initialBodyAlloc, initialBodyAlloc + 1,
+		initialBodyAlloc * bodyGrowth, initialBodyAlloc*bodyGrowth + 1, 3 << 20}
 	go func() {
 		for range sizes {
 			b, err := server.Receive()
@@ -406,5 +410,117 @@ func TestWriteFailureClosesConnection(t *testing.T) {
 		assert.Error(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the peer is stuck waiting for the rest of a truncated frame")
+	}
+}
+
+// forEachServerTransport runs fn against a listening server transport of each
+// kind, with a function returning new client transports for it.
+func forEachServerTransport(t *testing.T, fn func(t *testing.T, st rpc.ServerTransport, dial func() rpc.ClientTransport)) {
+	t.Run("tcp", func(t *testing.T) {
+		st, port := listenLocal(t, ServerTransportConfig{})
+		fn(t, st, func() rpc.ClientTransport {
+			return NewClientTransport(ClientTransportConfig{Host: "127.0.0.1", Port: port})
+		})
+	})
+	t.Run("tls", func(t *testing.T) {
+		certFile, keyFile := writeSelfSignedCert(t)
+		st := NewServerTransportTLS(ServerTransportTLSConfig{CertFile: certFile, KeyFile: keyFile})
+		require.NoError(t, st.Listen())
+		defer st.Close()
+		fn(t, st, func() rpc.ClientTransport {
+			return NewClientTransportTLS(ClientTransportTLSConfig{
+				Host: "127.0.0.1", Port: st.listener.Addr().(*net.TCPAddr).Port, InsecureSkipVerify: true,
+			})
+		})
+	})
+}
+
+// TestConnectionBurstIsNotDropped: clients that connect faster than the server
+// calls Accept must wait their turn, not be disconnected.
+func TestConnectionBurstIsNotDropped(t *testing.T) {
+	const clients = 64
+	forEachServerTransport(t, func(t *testing.T, st rpc.ServerTransport, dial func() rpc.ClientTransport) {
+		for i := 0; i < clients; i++ {
+			c, err := dial().Connect()
+			require.NoError(t, err)
+			defer c.Close()
+			require.NoError(t, c.Send([]byte{byte(i)}, 0))
+		}
+		time.Sleep(50 * time.Millisecond) // let the server side catch up
+
+		seen := map[byte]bool{}
+		for i := 0; i < clients; i++ {
+			b, err := acceptOne(t, st).Receive()
+			require.NoError(t, err)
+			seen[b[0]] = true
+		}
+		assert.Len(t, seen, clients)
+	})
+}
+
+// TestCloseDropsUnacceptedConnections: closing the transport disconnects
+// clients that Accept never took, and ends Accept.
+func TestCloseDropsUnacceptedConnections(t *testing.T) {
+	forEachServerTransport(t, func(t *testing.T, st rpc.ServerTransport, dial func() rpc.ClientTransport) {
+		var clients []rpc.Connection
+		for i := 0; i < 3; i++ {
+			c, err := dial().Connect()
+			require.NoError(t, err)
+			defer c.Close()
+			clients = append(clients, c)
+		}
+		time.Sleep(50 * time.Millisecond)
+		require.NoError(t, st.Close())
+
+		for _, c := range clients {
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := c.Receive()
+				errCh <- err
+			}()
+			select {
+			case err := <-errCh:
+				assert.Error(t, err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("a connection that was never accepted is still open after Close")
+			}
+		}
+		_, err := st.Accept()
+		assert.ErrorIs(t, err, rpc.ErrTransportClosed)
+	})
+}
+
+// TestReceiveAllocatesAsDataArrives: a length header alone must not make the
+// receiver allocate the size it declares, and a body cut short anywhere is an
+// error rather than a clean close.
+func TestReceiveAllocatesAsDataArrives(t *testing.T) {
+	const declared = 32 << 20
+	allocated := func() uint64 {
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.TotalAlloc
+	}
+	// The body stops within the first read, and exactly at its end.
+	for _, sent := range []int{1, initialBodyAlloc} {
+		serverEnd, clientEnd := net.Pipe()
+		conn := newTCPConnection(serverEnd, 0, declared, 0)
+		body := make([]byte, sent)
+		before := allocated()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := conn.Receive()
+			errCh <- err
+		}()
+		// net.Pipe is unbuffered, so once a write returns Receive has consumed it.
+		_, err := clientEnd.Write([]byte{declared >> 24, 0, 0, 0})
+		require.NoError(t, err)
+		_, err = clientEnd.Write(body)
+		require.NoError(t, err)
+		clientEnd.Close()
+
+		err = <-errCh
+		assert.ErrorIs(t, err, io.ErrUnexpectedEOF, "after %d of %d bytes", sent, declared)
+		assert.False(t, rpc.IsConnectionClosed(err))
+		assert.Less(t, allocated()-before, uint64(1<<20), "allocated too much for a %d-byte body", sent)
 	}
 }

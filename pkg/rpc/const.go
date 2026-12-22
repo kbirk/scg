@@ -52,6 +52,17 @@ const (
 	StreamStatusError = uint8(0x01)
 )
 
+// Error codes identify rejections made by the server itself, so the client can
+// return the matching sentinel error. A unary error response carries its code in
+// one byte after the message; a stream CLOSE carries it as the status. Peers that
+// predate the codes ignore the extra byte and treat any status other than OK as
+// an error, and a response without a code is a plain error. An error returned by
+// a handler never carries a code: these mean the request did not run.
+const (
+	ErrorCodeServerShuttingDown = uint8(0x02) // ErrServerShuttingDown
+	ErrorCodeServerBusy         = uint8(0x03) // ErrServerBusy
+)
+
 type Message interface {
 	BitSize() int
 	ToJSON() ([]byte, error)

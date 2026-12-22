@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/kbirk/scg/pkg/log"
 	"github.com/kbirk/scg/pkg/serialize"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -784,4 +786,120 @@ func TestCallAfterCloseDoesNotJoinDiscardedDial(t *testing.T) {
 	require.NoError(t, <-errB)
 	assert.Equal(t, "b", <-resB)
 	c.Close()
+}
+
+// TestUnaryPanicIsAnswered: a panic in a handler gets the caller an error
+// response and is reported. The process, the connection and (with
+// MaxConcurrentRequests) the request queue carry on.
+func TestUnaryPanicIsAnswered(t *testing.T) {
+	for _, limit := range []int{0, 1} {
+		t.Run(fmt.Sprintf("MaxConcurrentRequests=%d", limit), func(t *testing.T) {
+			reported := make(chan string, 1)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			s := NewServer(ServerConfig{
+				MaxConcurrentRequests: limit,
+				ErrHandler: func(err error) {
+					if !IsConnectionClosed(err) {
+						reported <- err.Error()
+					}
+				},
+			})
+			s.RegisterServer(1, "echo", &echoStub{payloadHook: func(payload []byte) {
+				if string(payload) == "boom" {
+					close(entered)
+					<-release
+					panic("secret detail")
+				}
+			}})
+			client, done := startServerConn(s)
+			defer func() { client.Close(); <-done }()
+
+			require.NoError(t, client.Send(requestFrame(t, context.Background(), 1, 1, 1, []byte("boom")), 1))
+			<-entered
+			if limit > 0 {
+				// Queued behind the request that is about to panic.
+				require.NoError(t, client.Send(requestFrame(t, context.Background(), 2, 1, 1, []byte("ok")), 1))
+				require.Eventually(t, func() bool { return queuedRequests(s) == 1 }, 2*time.Second, time.Millisecond)
+			}
+			close(release)
+
+			resp := recvResponse(t, client)
+			assert.Equal(t, uint64(1), resp.requestID)
+			assert.True(t, resp.isError)
+			assert.Equal(t, "internal server error", resp.errMsg, "the panic's details must not reach the client")
+			msg := <-reported
+			assert.Contains(t, msg, "secret detail")
+			assert.Contains(t, msg, "rpc_fixes_test.go", "the report should include the panic's stack")
+
+			if limit == 0 {
+				require.NoError(t, client.Send(requestFrame(t, context.Background(), 2, 1, 1, []byte("ok")), 1))
+			}
+			resp = recvResponse(t, client)
+			assert.Equal(t, uint64(2), resp.requestID)
+			assert.False(t, resp.isError, resp.errMsg)
+			assert.Equal(t, "ok", string(resp.payload))
+
+			// The panicking request no longer counts as in flight.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			assert.NoError(t, s.unaryHandlers.wait(ctx))
+		})
+	}
+}
+
+// errorLogger is a log.Logger that records Error calls.
+type errorLogger struct {
+	log.Logger
+	msgs []string
+}
+
+func (l *errorLogger) Error(args ...interface{}) { l.msgs = append(l.msgs, fmt.Sprint(args...)) }
+
+// TestPanicIsNeverSilent: a recovered panic is reported to whichever of Logger
+// and ErrHandler is configured, and to stderr only if neither is.
+func TestPanicIsNeverSilent(t *testing.T) {
+	report := func(conf ServerConfig) (stderr string) {
+		r, w, err := os.Pipe()
+		require.NoError(t, err)
+		defer r.Close()
+		saved := os.Stderr
+		os.Stderr = w
+		NewServer(conf).reportPanic("unary handler", "secret detail")
+		os.Stderr = saved
+		require.NoError(t, w.Close())
+		out, err := io.ReadAll(r)
+		require.NoError(t, err)
+		return string(out)
+	}
+
+	assert.Contains(t, report(ServerConfig{}), "panic in unary handler: secret detail")
+
+	logger := &errorLogger{}
+	assert.Empty(t, report(ServerConfig{Logger: logger}))
+	require.Len(t, logger.msgs, 1)
+	assert.Contains(t, logger.msgs[0], "panic in unary handler: secret detail")
+
+	// Not even a panic about a closed connection is mistaken for a disconnect,
+	// which is not reported.
+	var handled []string
+	conf := ServerConfig{ErrHandler: func(err error) { handled = append(handled, err.Error()) }}
+	assert.Empty(t, report(conf))
+	NewServer(conf).reportPanic("stream handler", ErrConnectionClosed)
+	require.Len(t, handled, 2)
+	assert.Contains(t, handled[0], "panic in unary handler: secret detail")
+	assert.Contains(t, handled[1], "panic in stream handler: connection closed")
+}
+
+// queuedRequests returns the number of requests waiting on s's connections.
+func queuedRequests(s *Server) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for sc := range s.conns {
+		sc.reqMu.Lock()
+		n += len(sc.queue)
+		sc.reqMu.Unlock()
+	}
+	return n
 }

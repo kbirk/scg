@@ -179,7 +179,8 @@ type ServerTransport struct {
 	server             *http.Server
 	addr               net.Addr // bound address (useful when Port is 0)
 	upgrader           websocket.Upgrader
-	connCh             chan rpc.Connection
+	connCh             chan rpc.Connection // unbuffered: a connection is either taken by Accept or closed
+	closeCh            chan struct{}       // closed by Close
 	mu                 *sync.Mutex
 	closed             bool
 }
@@ -215,8 +216,9 @@ func NewServerTransport(config ServerTransportConfig) *ServerTransport {
 			ReadBufferSize:  readBufferSize,
 			WriteBufferSize: serverWriteBufferSize,
 		},
-		connCh: make(chan rpc.Connection, 16), // buffered channel for connections
-		mu:     &sync.Mutex{},
+		connCh:  make(chan rpc.Connection),
+		closeCh: make(chan struct{}),
+		mu:      &sync.Mutex{},
 	}
 }
 
@@ -279,28 +281,23 @@ func (t *ServerTransport) handleWebSocket(w http.ResponseWriter, r *http.Request
 
 	wsConn := newConnection(conn, t.MaxSendMessageSize, t.MaxRecvMessageSize, t.WriteTimeout)
 
-	// Hold the lock across the non-blocking send so Close cannot close the
-	// channel between the closed check and the send.
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
-		conn.Close()
-		return
-	}
+	// Wait for Accept to take the connection (this is the request's own
+	// goroutine, so other clients are not held up), or close it if the transport
+	// is closed first.
 	select {
 	case t.connCh <- wsConn:
-	default:
-		// Channel is full, close the connection
+	case <-t.closeCh:
 		conn.Close()
 	}
 }
 
 func (t *ServerTransport) Accept() (rpc.Connection, error) {
-	conn, ok := <-t.connCh
-	if !ok {
+	select {
+	case conn := <-t.connCh:
+		return conn, nil
+	case <-t.closeCh:
 		return nil, rpc.ErrTransportClosed
 	}
-	return conn, nil
 }
 
 func (t *ServerTransport) Close() error {
@@ -312,7 +309,7 @@ func (t *ServerTransport) Close() error {
 	}
 
 	t.closed = true
-	close(t.connCh)
+	close(t.closeCh)
 
 	if t.server != nil {
 		return t.server.Close()

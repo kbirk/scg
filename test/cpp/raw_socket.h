@@ -70,8 +70,37 @@ public:
 		}
 		return false;
 	}
+	// readFrame reads one length-prefixed frame's payload; empty on timeout or close.
+	std::vector<uint8_t> readFrame(int timeoutMs) {
+		std::vector<uint8_t> header(4);
+		if (!readFull(header, timeoutMs)) {
+			return {};
+		}
+		std::vector<uint8_t> payload((size_t(header[0]) << 24) | (size_t(header[1]) << 16) | (size_t(header[2]) << 8) | size_t(header[3]));
+		return readFull(payload, timeoutMs) ? payload : std::vector<uint8_t>{};
+	}
 
 private:
+	bool readFull(std::vector<uint8_t>& out, int timeoutMs) {
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+		size_t off = 0;
+		while (off < out.size()) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				return false;
+			}
+			pollfd p{fd_, POLLIN, 0};
+			if (::poll(&p, 1, 50) <= 0) {
+				continue;
+			}
+			ssize_t n = ::recv(fd_, out.data() + off, out.size() - off, 0);
+			if (n <= 0) {
+				return false;
+			}
+			off += size_t(n);
+		}
+		return true;
+	}
+
 	int fd_ = -1;
 	bool connected_ = false;
 };

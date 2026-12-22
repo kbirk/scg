@@ -44,5 +44,13 @@ namespace rpc {
 	// Stream close statuses, carried in a CLOSE frame.
 	constexpr uint8_t STREAM_STATUS_OK = 0x00;
 	constexpr uint8_t STREAM_STATUS_ERROR = 0x01;
+
+	// Error codes identify rejections made by the server itself, so a client can
+	// tell them from errors returned by a handler: the request did not run. A
+	// unary error response carries its code in one byte after the message; a
+	// stream CLOSE carries it as the status. Clients that don't know the codes
+	// ignore the extra byte and treat any status other than OK as an error.
+	constexpr uint8_t ERROR_CODE_SERVER_SHUTTING_DOWN = 0x02;
+	constexpr uint8_t ERROR_CODE_SERVER_BUSY = 0x03;
 }
 }

@@ -21,6 +21,7 @@
 #include "scg/transport.h"
 #include "scg/error.h"
 #include "scg/logger.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -56,6 +57,15 @@ namespace detail {
 // writes (and, for TLS, the close_notify exchange) before forcing the socket
 // shut.
 constexpr std::chrono::milliseconds CLOSE_FLUSH_TIMEOUT{1000};
+
+// INITIAL_BODY_ALLOC is the most memory allocated for a frame on the strength of
+// its length header alone, so a peer cannot make this side allocate the full
+// receive limit by sending only a header. Once that much of a larger body has
+// arrived, its full length is reserved (growing in steps would copy the data
+// each time), but the buffer is still only filled in as data arrives, to at most
+// BODY_GROWTH times what has been received.
+constexpr size_t INITIAL_BODY_ALLOC = 64u << 10; // 64 KiB
+constexpr size_t BODY_GROWTH = 4;
 
 // drainIoContext runs the completions left in a stopped io_context (aborted
 // operations on sockets closed during shutdown, posted closes, ...) so that no
@@ -336,9 +346,21 @@ private:
 			onTerminal(false, "Message size exceeds receive limit");
 			return;
 		}
-		body_.resize(len);
+		bodyLen_ = len;
+		body_.clear();
+		readBody();
+	}
+
+	// readBody reads the next part of the frame body. body_ holds exactly the
+	// bytes received so far; see INITIAL_BODY_ALLOC for how it grows.
+	void readBody()
+	{
+		size_t received = body_.size();
+		size_t next = std::min(bodyLen_, std::max(INITIAL_BODY_ALLOC, received * BODY_GROWTH));
+		body_.reserve(received == 0 ? next : bodyLen_);
+		body_.resize(next);
 		auto self = this->shared_from_this();
-		asio::async_read(stream_, asio::buffer(body_),
+		asio::async_read(stream_, asio::buffer(body_.data() + received, next - received),
 			asio::bind_executor(strand_, [self](std::error_code ec, std::size_t /*length*/) {
 				self->onBody(ec);
 			}));
@@ -348,6 +370,10 @@ private:
 	{
 		if (ec) {
 			onReadError(ec);
+			return;
+		}
+		if (body_.size() < bodyLen_) {
+			readBody();
 			return;
 		}
 		if (ownedMessageHandler_) {
@@ -453,6 +479,7 @@ private:
 	std::deque<Outgoing> writeQueue_;
 	uint8_t readHeader_[4] = {0, 0, 0, 0};
 	std::vector<uint8_t> body_;
+	size_t bodyLen_ = 0; // declared length of the frame being read
 
 	uint32_t maxSendMessageSize_;
 	uint32_t maxRecvMessageSize_;

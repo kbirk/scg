@@ -24,7 +24,7 @@ type Client struct {
 	conn          Connection
 	connGen       uint64    // bumped on every (re)connect and on Close; guards stale teardown
 	dialing       *dialCall // in-flight dial shared by concurrent callers
-	requests      map[uint64]chan *serialize.Reader
+	requests      map[uint64]chan callResult
 	streams       map[uint64]*ClientStream
 	requestID     uint64
 	keepaliveStop chan struct{}
@@ -40,6 +40,13 @@ type Client struct {
 type dialCall struct {
 	done chan struct{}
 	err  error
+}
+
+// callResult completes a pending call: the response frame, or the reason the
+// connection went away before one arrived.
+type callResult struct {
+	reader *serialize.Reader
+	err    error
 }
 
 type ClientConfig struct {
@@ -62,7 +69,7 @@ func NewClient(conf ClientConfig) *Client {
 	c := &Client{
 		conf:      conf,
 		transport: conf.Transport,
-		requests:  make(map[uint64]chan *serialize.Reader),
+		requests:  make(map[uint64]chan callResult),
 		streams:   make(map[uint64]*ClientStream),
 	}
 	mw := append([]Middleware(nil), conf.middleware...)
@@ -101,7 +108,7 @@ func (c *Client) Close() error {
 	conn := c.conn
 	c.conn = nil
 	requests := c.requests
-	c.requests = make(map[uint64]chan *serialize.Reader)
+	c.requests = make(map[uint64]chan callResult)
 	streams := c.streams
 	c.streams = make(map[uint64]*ClientStream)
 	c.mu.Unlock()
@@ -113,7 +120,7 @@ func (c *Client) Close() error {
 	// Each channel is buffered (1) and was removed from the map under the lock,
 	// so this is its only sender: the sends cannot block.
 	for _, ch := range requests {
-		ch <- nil
+		ch <- callResult{err: ErrConnectionClosed}
 	}
 	for _, s := range streams {
 		s.die(ErrConnectionClosed)
@@ -136,7 +143,7 @@ func (c *Client) teardown(gen uint64, cause error) bool {
 	conn := c.conn
 	c.conn = nil
 	requests := c.requests
-	c.requests = make(map[uint64]chan *serialize.Reader)
+	c.requests = make(map[uint64]chan callResult)
 	streams := c.streams
 	c.streams = make(map[uint64]*ClientStream)
 	c.mu.Unlock()
@@ -148,7 +155,7 @@ func (c *Client) teardown(gen uint64, cause error) bool {
 		s.die(cause)
 	}
 	for _, ch := range requests {
-		ch <- nil
+		ch <- callResult{err: cause}
 	}
 	return true
 }
@@ -335,7 +342,7 @@ func (c *Client) receiveLoop(conn Connection, gen uint64) {
 				continue
 			}
 
-			ch <- reader
+			ch <- callResult{reader: reader}
 
 		case StreamPrefix:
 			if err := c.handleStreamFrame(conn, reader, &pongInFlight); err != nil {
@@ -401,7 +408,7 @@ func (c *Client) stopKeepaliveUnsafe() {
 	}
 }
 
-func (c *Client) sendMessage(ctx context.Context, serviceID uint64, methodID uint64, msg Message) (uint64, chan *serialize.Reader, error) {
+func (c *Client) sendMessage(ctx context.Context, serviceID uint64, methodID uint64, msg Message) (uint64, chan callResult, error) {
 	conn, gen, err := c.ensureConnected(ctx)
 	if err != nil {
 		return 0, nil, err
@@ -409,7 +416,7 @@ func (c *Client) sendMessage(ctx context.Context, serviceID uint64, methodID uin
 
 	// Register the request before sending so the response cannot be missed.
 	// With a buffered channel of size 1, a late send succeeds without blocking.
-	ch := make(chan *serialize.Reader, 1)
+	ch := make(chan callResult, 1)
 	c.mu.Lock()
 	if c.connGen != gen {
 		// The connection was torn down between connecting and registering.
@@ -457,12 +464,13 @@ func (c *Client) sendMessage(ctx context.Context, serviceID uint64, methodID uin
 	return requestID, ch, nil
 }
 
-func (c *Client) receiveMessage(ctx context.Context, requestID uint64, ch chan *serialize.Reader) (*serialize.Reader, error) {
+func (c *Client) receiveMessage(ctx context.Context, requestID uint64, ch chan callResult) (*serialize.Reader, error) {
 	select {
-	case reader := <-ch:
-		if reader == nil {
-			return nil, errors.New("channel closed")
+	case res := <-ch:
+		if res.err != nil {
+			return nil, res.err
 		}
+		reader := res.reader
 
 		var responseType uint8
 		if err := serialize.DeserializeUInt8(&responseType, reader); err != nil {
@@ -477,7 +485,15 @@ func (c *Client) receiveMessage(ctx context.Context, requestID uint64, ch chan *
 		if err := serialize.DeserializeString(&errMsg, reader); err != nil {
 			return nil, fmt.Errorf("malformed error response: %w", err)
 		}
-		return nil, errors.New(errMsg)
+		// The error code is optional: most errors, and all from an older server,
+		// end here, leaving at most the padding of the final byte.
+		var code uint8
+		if reader.RemainingBits() >= 8 {
+			if err := serialize.DeserializeUInt8(&code, reader); err != nil {
+				return nil, fmt.Errorf("malformed error response: %w", err)
+			}
+		}
+		return nil, newRemoteError(errMsg, code)
 	case <-ctx.Done():
 		// Context cancelled or timed out — clean up the request entry so the
 		// receive goroutine doesn't deliver to the orphaned channel.
@@ -500,6 +516,9 @@ func (c *Client) Call(ctx context.Context, serviceID uint64, methodID uint64, ms
 // OpenStream opens a bidirectional stream against the given service/method. The
 // returned ClientStream is registered with the client demux before the OPEN
 // frame is sent, so no inbound frame can be missed.
+//
+// ctx governs the whole stream, not just opening it: once it is done, the stream
+// ends on both sides.
 func (c *Client) OpenStream(ctx context.Context, serviceID uint64, methodID uint64) (*ClientStream, error) {
 	conn, gen, err := c.ensureConnected(ctx)
 	if err != nil {
@@ -524,8 +543,14 @@ func (c *Client) OpenStream(ctx context.Context, serviceID uint64, methodID uint
 			c.handleConnectionClosed(gen)
 			return nil, err
 		}
+		if errors.Is(err, ErrMessageTooLarge) {
+			// A local size check, not a connection failure.
+			return nil, err
+		}
 		return nil, c.handleError(gen, err)
 	}
+	// Only now, so a cancellation cannot reach the server ahead of the OPEN.
+	stream.watchContext()
 	return stream, nil
 }
 
@@ -594,7 +619,7 @@ func (c *Client) handleStreamFrame(conn Connection, reader *serialize.Reader, po
 			if message == "" {
 				message = "stream closed with error"
 			}
-			stream.die(errors.New(message))
+			stream.die(newRemoteError(message, status))
 		}
 		c.removeStream(streamID)
 

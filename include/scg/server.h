@@ -77,7 +77,9 @@ struct ServerConfig {
 	std::function<void(const error::Error&)> errorHandler;
 	// streamRecvBufferSize bounds each stream's inbound queue (0 = default).
 	size_t streamRecvBufferSize = 0;
-	// maxConcurrentStreams caps live streams per connection (0 = unlimited).
+	// maxConcurrentStreams caps the streams per connection (0 = unlimited). A
+	// stream counts until its handler returns, even if the client has already
+	// cancelled it, so the cap bounds the handler threads of a connection.
 	size_t maxConcurrentStreams = 0;
 	// keepaliveInterval, if > 0, enables server-initiated connection keepalive: a
 	// PING is sent after this much idle time. keepaliveTimeout is the max idle
@@ -604,7 +606,7 @@ private:
 		}
 		auto conn = connectionFor(connID);
 		if (conn) {
-			conn->sendOwned(respondWithError(requestID, error::Error("server overloaded")));
+			conn->sendOwned(respondWithError(requestID, error::Error("server overloaded"), ERROR_CODE_SERVER_BUSY));
 		}
 		handleError(error::Error("server overloaded: rejected unary request"));
 	}
@@ -707,15 +709,36 @@ private:
 		}
 	}
 
-	void removeStream(uint64_t connID, uint64_t streamID)
+	// removeStream deregisters a stream. It leaves the entry alone if the id now
+	// belongs to another stream: a client may reuse the id of a stream it
+	// cancelled while that stream's handler is still running.
+	void removeStream(uint64_t connID, const std::shared_ptr<ServerStream>& stream)
 	{
 		std::lock_guard<std::mutex> lock(mu_);
+		removeStreamLocked(connID, stream);
+	}
+
+	void removeStreamLocked(uint64_t connID, const std::shared_ptr<ServerStream>& stream)
+	{
 		auto it = connStreams_.find(connID);
-		if (it != connStreams_.end()) {
-			it->second.erase(streamID);
-			if (it->second.empty()) {
-				connStreams_.erase(it);
-			}
+		if (it == connStreams_.end()) {
+			return;
+		}
+		auto sit = it->second.find(stream->streamID());
+		if (sit != it->second.end() && sit->second == stream) {
+			it->second.erase(sit);
+		}
+		if (it->second.empty()) {
+			connStreams_.erase(it);
+		}
+	}
+
+	// releaseStreamSlotLocked gives back a handler's maxConcurrentStreams slot.
+	void releaseStreamSlotLocked(uint64_t connID)
+	{
+		auto it = connStreamHandlers_.find(connID);
+		if (it != connStreamHandlers_.end() && --it->second == 0) {
+			connStreamHandlers_.erase(it);
 		}
 	}
 
@@ -766,24 +789,29 @@ private:
 
 			auto stream = std::make_shared<ServerStream>(conn, ctx, streamID, config_.streamRecvBufferSize);
 			std::string rejectReason;
+			uint8_t rejectStatus = STREAM_STATUS_ERROR;
 			{
 				std::lock_guard<std::mutex> lock(mu_);
 				if (!running_) {
 					rejectReason = "server shutting down";
+					rejectStatus = ERROR_CODE_SERVER_SHUTTING_DOWN;
 				} else {
-					auto& connMap = connStreams_[connID];
-					if (connMap.count(streamID) != 0) {
+					auto live = connStreams_.find(connID);
+					auto handlers = connStreamHandlers_.find(connID);
+					if (live != connStreams_.end() && live->second.count(streamID) != 0) {
 						rejectReason = "duplicate stream id";
-					} else if (config_.maxConcurrentStreams > 0 && connMap.size() >= config_.maxConcurrentStreams) {
+					} else if (config_.maxConcurrentStreams > 0 && handlers != connStreamHandlers_.end() &&
+							   handlers->second >= config_.maxConcurrentStreams) {
 						rejectReason = "max concurrent streams exceeded";
 					} else {
-						connMap[streamID] = stream;
+						connStreams_[connID][streamID] = stream;
+						connStreamHandlers_[connID]++;
 						activeStreamHandlers_++;
 					}
 				}
 			}
 			if (!rejectReason.empty()) {
-				conn->sendOwned(serializeStreamClose(streamID, STREAM_STATUS_ERROR, rejectReason));
+				conn->sendOwned(serializeStreamClose(streamID, rejectStatus, rejectReason));
 				return;
 			}
 			try {
@@ -795,13 +823,8 @@ private:
 				// and reject the stream instead of terminating the process.
 				{
 					std::lock_guard<std::mutex> lock(mu_);
-					auto it = connStreams_.find(connID);
-					if (it != connStreams_.end()) {
-						it->second.erase(streamID);
-						if (it->second.empty()) {
-							connStreams_.erase(it);
-						}
-					}
+					removeStreamLocked(connID, stream);
+					releaseStreamSlotLocked(connID);
 					activeStreamHandlers_--;
 					handlersDone_.notify_all();
 				}
@@ -835,7 +858,7 @@ private:
 					if (conn) {
 						conn->sendOwned(serializeStreamClose(streamID, STREAM_STATUS_ERROR, "stream receive buffer overflow"));
 					}
-					removeStream(connID, streamID);
+					removeStream(connID, stream);
 				}
 				break;
 			case STREAM_FRAME_HALF_CLOSE:
@@ -843,7 +866,7 @@ private:
 				break;
 			case STREAM_FRAME_CLOSE:
 				stream->die(error::Error("stream cancelled by client"));
-				removeStream(connID, streamID);
+				removeStream(connID, stream);
 				break;
 			default:
 				break;
@@ -880,11 +903,25 @@ private:
 			entry = &it->second;
 		}
 
+		bool finished = false;
 		auto finish = [&](uint8_t status, const std::string& msg) {
+			// End the stream for any handle the handler left behind: send() fails
+			// rather than sending frames after the terminal CLOSE, and a thread
+			// parked in recv() returns, since no later frame could wake it once
+			// the stream is deregistered. Messages already buffered are still
+			// delivered first.
+			stream->die(error::Error("stream closed"));
+			if (!finished) {
+				finished = true;
+				// Before the CLOSE, so a client that reacts to it by opening
+				// another stream finds the slot free.
+				std::lock_guard<std::mutex> lock(mu_);
+				removeStreamLocked(connID, stream);
+				releaseStreamSlotLocked(connID);
+			}
 			if (conn) {
 				conn->sendOwned(serializeStreamClose(streamID, status, msg));
 			}
-			removeStream(connID, streamID);
 		};
 
 		if (!entry || !entry->streamHandler) {
@@ -977,7 +1014,7 @@ private:
 		}
 		if (!started) {
 			// Queued behind a shutdown: answer without running the handler.
-			conn->sendOwned(respondWithError(requestID, error::Error("server shutting down")));
+			conn->sendOwned(respondWithError(requestID, error::Error("server shutting down"), ERROR_CODE_SERVER_SHUTTING_DOWN));
 			return;
 		}
 		auto registry = registrySnapshot();
@@ -1055,8 +1092,9 @@ private:
 		return stack;
 	}
 
-	// Create an error response
-	std::vector<uint8_t> respondWithError(uint64_t requestID, const error::Error& err)
+	// Create an error response. code (0 = none) identifies a rejection made by
+	// the server itself.
+	std::vector<uint8_t> respondWithError(uint64_t requestID, const error::Error& err, uint8_t code = 0)
 	{
 		using scg::serialize::bit_size; // ADL trickery
 
@@ -1067,12 +1105,18 @@ private:
 			bit_size(requestID) +
 			bit_size(ERROR_RESPONSE) +
 			bit_size(errMsg);
+		if (code != 0) {
+			bitSize += bit_size(code);
+		}
 
 		serialize::Writer writer(serialize::bits_to_bytes(bitSize));
 		writer.write(RESPONSE_PREFIX);
 		writer.write(requestID);
 		writer.write(ERROR_RESPONSE);
 		writer.write(errMsg);
+		if (code != 0) {
+			writer.write(code);
+		}
 
 		return std::move(writer).take();
 	}
@@ -1108,6 +1152,10 @@ private:
 	// accumulating until shutdown); shutdown waits for the count to reach zero.
 	std::map<uint64_t, StreamHandler> streamServices_;
 	std::map<uint64_t, std::map<uint64_t, std::shared_ptr<ServerStream>>> connStreams_;
+	// Stream handlers still running, per connection. This can exceed the size of
+	// the connection's connStreams_ entry: a stream the client cancelled is
+	// deregistered at once, while its handler runs until it notices.
+	std::map<uint64_t, size_t> connStreamHandlers_;
 	int activeStreamHandlers_ = 0;
 	// Unary requests admitted to the worker pool (queued or running), for the
 	// pending-request bounds, and those whose handler has started, which

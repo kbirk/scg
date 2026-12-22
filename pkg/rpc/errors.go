@@ -13,15 +13,16 @@ import (
 var (
 	// ErrConnectionClosed reports a connection that was closed cleanly, by
 	// either peer or locally. It is not treated as an error by the client or
-	// server (ErrHandler is not invoked for it).
+	// server (ErrHandler is not invoked for it), but calls and streams in flight
+	// on the connection fail with it.
 	ErrConnectionClosed = errors.New("connection closed")
 
 	// ErrTransportClosed is returned by ServerTransport.Accept (and Listen)
 	// once the transport has been closed.
 	ErrTransportClosed = errors.New("transport is closed")
 
-	// ErrServerShuttingDown is returned to callers whose requests arrive after
-	// Server.Shutdown has begun.
+	// ErrServerShuttingDown is returned to callers whose requests or streams
+	// arrive after Server.Shutdown has begun. The handler did not run.
 	ErrServerShuttingDown = errors.New("server shutting down")
 
 	// ErrMessageTooLarge is matched (via errors.Is) by the errors transports
@@ -30,7 +31,8 @@ var (
 
 	// ErrServerBusy is returned to callers whose unary request arrives when a
 	// connection already has MaxConcurrentRequests requests running and as
-	// many queued.
+	// many queued, or (from a C++ server) when its pending-request limits are
+	// reached. The handler did not run.
 	ErrServerBusy = errors.New("server busy")
 )
 
@@ -54,6 +56,29 @@ func (e *messageSizeError) Is(target error) bool { return target == ErrMessageTo
 // ErrMessageTooLarge with errors.Is and keeps the historical message text.
 func NewMessageSizeError(size uint64, limit uint64, direction string) error {
 	return &messageSizeError{msg: fmt.Sprintf("message size %d exceeds %s limit %d", size, direction, limit)}
+}
+
+// codedError is an error reported by the server with an error code. Its text is
+// the server's, and it matches the code's sentinel with errors.Is.
+type codedError struct {
+	msg      string
+	sentinel error
+}
+
+func (e *codedError) Error() string { return e.msg }
+func (e *codedError) Unwrap() error { return e.sentinel }
+
+// newRemoteError builds the error for a message and error code received from the
+// server. Without a code this client knows, it is a plain error.
+func newRemoteError(msg string, code uint8) error {
+	switch code {
+	case ErrorCodeServerShuttingDown:
+		return &codedError{msg: msg, sentinel: ErrServerShuttingDown}
+	case ErrorCodeServerBusy:
+		return &codedError{msg: msg, sentinel: ErrServerBusy}
+	default:
+		return errors.New(msg)
+	}
 }
 
 // IsConnectionClosed reports whether err represents a closed connection: the

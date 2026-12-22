@@ -26,6 +26,12 @@ const (
 	// readBufferSize is the per-connection read buffer: it lets a frame's
 	// 4-byte header and a small body arrive in one read syscall.
 	readBufferSize = 4 << 10
+	// initialBodyAlloc is the most memory allocated for a frame on the strength
+	// of its length header alone. A larger body's buffer grows as data arrives,
+	// to at most bodyGrowth times what has been received, so a peer cannot make
+	// this side allocate the full receive limit by sending only a header.
+	initialBodyAlloc = 64 << 10
+	bodyGrowth       = 4
 )
 
 var framePool = sync.Pool{
@@ -178,11 +184,35 @@ func (c *TCPConnection) Receive() ([]byte, error) {
 		return nil, rpc.NewMessageSizeError(uint64(length), uint64(c.maxRecvMessageSize), "receive")
 	}
 
-	data := make([]byte, length)
-	if _, err := io.ReadFull(c.br, data); err != nil {
+	data, err := c.readBody(uint64(length))
+	if err != nil {
 		return nil, c.readErr(err)
 	}
 	return data, nil
+}
+
+// readBody reads a frame body of the given length, allocating in proportion to
+// the data received (see initialBodyAlloc).
+func (c *TCPConnection) readBody(length uint64) ([]byte, error) {
+	data := make([]byte, min(length, initialBodyAlloc))
+	read := 0
+	for {
+		n, err := io.ReadFull(c.br, data[read:])
+		read += n
+		if err != nil {
+			if err == io.EOF && read > 0 {
+				// ReadFull saw no data in this step, but the body is truncated.
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		if uint64(read) == length {
+			return data, nil
+		}
+		grown := make([]byte, min(length, uint64(read)*bodyGrowth))
+		copy(grown, data)
+		data = grown
+	}
 }
 
 func (c *TCPConnection) Close() error {
@@ -213,7 +243,8 @@ type ServerTransport struct {
 	MaxRecvMessageSize uint32
 	WriteTimeout       time.Duration
 	listener           net.Listener
-	connCh             chan rpc.Connection
+	connCh             chan rpc.Connection // unbuffered: a connection is either taken by Accept or closed
+	closeCh            chan struct{}       // closed by Close
 	mu                 sync.Mutex
 	closed             bool
 }
@@ -246,7 +277,8 @@ func NewServerTransport(config ServerTransportConfig) *ServerTransport {
 		MaxSendMessageSize: config.MaxSendMessageSize,
 		MaxRecvMessageSize: recvSizeOrDefault(config.MaxRecvMessageSize),
 		WriteTimeout:       config.WriteTimeout,
-		connCh:             make(chan rpc.Connection, 16),
+		connCh:             make(chan rpc.Connection),
+		closeCh:            make(chan struct{}),
 	}
 }
 
@@ -293,29 +325,24 @@ func (t *ServerTransport) acceptLoop(l net.Listener) {
 	}
 }
 
-// deliver hands an accepted connection to Accept, closing it if the transport
-// is closed or the backlog is full. The lock is held across the (non-blocking)
-// send so Close cannot close the channel underneath it.
+// deliver hands an accepted connection to Accept, waiting until it is taken, and
+// closes it if the transport is closed first. While it waits, a burst of new
+// connections queues in the kernel's listen backlog instead of being dropped.
 func (t *ServerTransport) deliver(c *TCPConnection) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
-		c.Close()
-		return
-	}
 	select {
 	case t.connCh <- c:
-	default:
+	case <-t.closeCh:
 		c.Close()
 	}
 }
 
 func (t *ServerTransport) Accept() (rpc.Connection, error) {
-	conn, ok := <-t.connCh
-	if !ok {
+	select {
+	case conn := <-t.connCh:
+		return conn, nil
+	case <-t.closeCh:
 		return nil, rpc.ErrTransportClosed
 	}
-	return conn, nil
 }
 
 func (t *ServerTransport) Close() error {
@@ -327,7 +354,7 @@ func (t *ServerTransport) Close() error {
 	}
 
 	t.closed = true
-	close(t.connCh)
+	close(t.closeCh)
 
 	if t.listener != nil {
 		return t.listener.Close()

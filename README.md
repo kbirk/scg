@@ -700,19 +700,26 @@ Generated output is deterministic. `./run-codegen-checks.sh` verifies this, comp
 
 ### Decoding limits
 
-Generated decoders reject a container whose declared length cannot fit in the remaining bytes, and cap preallocation, so a small frame cannot force a large allocation. The per-frame receive cap (`MaxRecvMessageSize`, default 32 MiB) still bounds total input. Messages that decode to many small elements can still expand by roughly the in-memory size of each element relative to its wire size. Lower the receive cap if that matters for your deployment.
+Generated decoders reject a container whose declared length cannot fit in the remaining bytes, and cap preallocation, so a small frame cannot force a large allocation. On the TCP transports, the buffer for a frame over 64 KiB grows as its data arrives, so a length header alone does not cause a large allocation either. The per-frame receive cap (`MaxRecvMessageSize`, default 32 MiB) still bounds total input. Messages that decode to many small elements can still expand by roughly the in-memory size of each element relative to its wire size. Lower the receive cap if that matters for your deployment.
 
 ### Go runtime
 
 -   **TCP:** each frame is sent with a single write, and `TCP_NODELAY` is always left enabled (Go's default). The `NoDelay` config field is kept for compatibility; setting it to `false` no longer turns Nagle's algorithm on.
 -   **The server always replies.** A request for an unknown service, a request arriving during shutdown, or a response the server cannot send (for example, one over `MaxSendMessageSize`) produces an error response instead of leaving the caller waiting.
+-   **Panics are contained.** A panic in a handler or middleware, including the one caused by returning a nil response with a nil error, fails only that call or stream. The caller gets "internal server error"; the panic value and stack go to `ErrHandler` and `Logger`, or to stderr if neither is set. As usual in Go, a panic in a goroutine the handler itself started still ends the process.
+-   **Bursts of new connections wait to be accepted** instead of being closed when they arrive faster than the server accepts them.
 -   **`Server.Shutdown(ctx)`** stops accepting connections, rejects new requests and streams with `rpc.ErrServerShuttingDown`, waits for in-flight unary calls to finish, then closes every connection (cancelling open streams) and waits for their handlers to exit. If `ctx` expires first, it force-closes the remaining connections (without waiting on stuck peers) and returns `ctx.Err()`. Transports can support this by implementing the optional `rpc.ForceCloser` interface. A server cannot be restarted after `Shutdown`.
 -   **A failed write closes the connection.** If a send fails partway (for example on a `WriteTimeout`), the connection is torn down rather than reused with a truncated frame, and in-flight calls on it fail.
 -   **Sentinel errors:** `rpc.ErrConnectionClosed`, `rpc.ErrTransportClosed`, `rpc.ErrServerShuttingDown`, `rpc.ErrServerBusy` and `rpc.ErrMessageTooLarge`, checked with `errors.Is` or `rpc.IsConnectionClosed(err)`. `Client.Close()` does not invoke `ErrHandler`.
+    -   `ErrServerBusy` and `ErrServerShuttingDown` match only when the server itself turned the request away, so its handler did not run. An error returned by a handler never matches them, whatever its text. This works with Go and C++ servers; a server older than these error codes sends the text alone.
+    -   A call or stream in flight when the connection closes fails with `ErrConnectionClosed`. If the connection failed instead, the error wraps the cause.
 -   **The client never holds its lock across network I/O.** Concurrent calls share a single dial, and each caller's context deadline bounds how long it waits. A connection dropped mid-call fails that call promptly.
--   **Unary handler contexts** are cancelled when the client's connection drops.
+-   **Unary handler contexts** are cancelled when the client's connection drops. Cancelling a single unary call only stops the client waiting for it: the server is not told, and the handler runs to completion.
+-   **A stream's context governs the whole stream.** When the context passed to open a stream is cancelled or reaches its deadline, the stream ends on both sides, whether or not the client is in `Recv`.
+-   **A message over the client's send limit** fails only that call, stream open or send, with `rpc.ErrMessageTooLarge`. The connection stays open.
 -   **Optional configuration:**
     -   `ServerConfig.MaxConcurrentRequests`: running unary requests per connection (0 = unlimited). Requests beyond the limit wait in a first-in-first-out queue of the same size. If that queue is also full, the caller immediately gets `rpc.ErrServerBusy`. The connection keeps reading throughout, so keepalives and streams are unaffected.
+    -   `ServerConfig.MaxConcurrentStreams`: streams per connection (0 = unlimited). A stream counts until its handler returns, even if the client has already cancelled it. A stream over the limit is rejected with an error.
     -   `WriteTimeout` on the TCP, TLS and WebSocket transports. 0 means no timeout.
     -   `HandshakeTimeout` on the TLS transports. The default is 10 s, applied to server and client handshakes.
 -   **WebSocket:** `Listen` returns bind and certificate errors directly. The client handshake times out after `websocket.DefaultHandshakeTimeout` (45 s), and the server applies a 30 s read-header timeout.
@@ -726,7 +733,9 @@ Generated decoders reject a container whose declared length cannot fit in the re
     -   `connectTimeout`: client transports bound connect (including the TLS handshake) by the call's deadline, or by this value (default 10 s).
     -   `handshakeTimeout`: TLS servers drop connections that don't complete the handshake within this time (default 10 s).
     -   `maxWriteQueueBytes`: each connection's outbound queue is capped (default 64 MiB; 0 disables the cap).
+    -   `ServerConfig::maxConcurrentStreams`: streams per connection (default 0, unlimited), counted as described for Go. Each running stream handler occupies a thread.
 -   **Server shutdown** closes accepted connections and waits for in-flight unary and stream handlers. The server always replies, as described for Go. Exceptions thrown by stream handlers or middleware close the stream with an error instead of terminating the process.
+-   **Stream handles outlive their handler safely.** Once a stream handler returns, `send()` on a handle it kept fails, and `recv()` returns any messages already buffered and then `Closed`. The Go server behaves the same way, with `rpc.ErrStreamClosed`.
 -   **Client:** errors carry their real cause (for example "Connection closed" or "keepalive timeout") instead of "Unknown error". `disconnect()` followed by a new call reconnects. Dropping the last handle to a live `ClientStream` cancels it on the server.
 -   **Serialization:**
     -   UUIDs of any version are accepted.

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,7 +56,9 @@ type ServerConfig struct {
 	Logger     log.Logger
 	// StreamRecvBufferSize bounds each stream's inbound queue (0 = default).
 	StreamRecvBufferSize int
-	// MaxConcurrentStreams caps live streams per connection (0 = unlimited).
+	// MaxConcurrentStreams caps the streams per connection (0 = unlimited). A
+	// stream counts until its handler returns, even if the client has already
+	// cancelled it, so the cap bounds the handlers a connection can have running.
 	MaxConcurrentStreams int
 	// MaxConcurrentRequests caps the unary requests running concurrently per
 	// connection (0 = unlimited). A request arriving at the cap waits in a
@@ -168,20 +172,32 @@ func (sc *serverConn) forceClose() {
 	sc.conn.Close()
 }
 
+// RespondWithError encodes an error response with err's text.
 func RespondWithError(requestID uint64, err error) []byte {
-	size := serialize.BitsToBytes(
-		BitSizePrefix() +
-			serialize.BitSizeUInt64(requestID) +
-			serialize.BitSizeUInt8(ErrorResponse) +
-			serialize.BitSizeString(err.Error()))
+	return respondWithErrorCode(requestID, err, 0)
+}
 
-	writer := getWriter(size)
+// respondWithErrorCode is RespondWithError for a rejection made by the server
+// itself, which code (0 = none) identifies to the client.
+func respondWithErrorCode(requestID uint64, err error, code uint8) []byte {
+	bits := BitSizePrefix() +
+		serialize.BitSizeUInt64(requestID) +
+		serialize.BitSizeUInt8(ErrorResponse) +
+		serialize.BitSizeString(err.Error())
+	if code != 0 {
+		bits += serialize.BitSizeUInt8(code)
+	}
+
+	writer := getWriter(serialize.BitsToBytes(bits))
 	defer putWriter(writer)
 
 	SerializePrefix(writer, ResponsePrefix)
 	serialize.SerializeUInt64(writer, requestID)
 	serialize.SerializeUInt8(writer, ErrorResponse)
 	serialize.SerializeString(writer, err.Error())
+	if code != 0 {
+		serialize.SerializeUInt8(writer, code)
+	}
 
 	// Copy bytes since we're returning the writer to the pool
 	bs := writer.Bytes()
@@ -264,6 +280,22 @@ func (s *Server) handleError(err error) {
 	if s.conf.ErrHandler != nil {
 		s.conf.ErrHandler(err)
 	}
+}
+
+// errInternal is what the peer is told about a panic; the details, which may be
+// sensitive, are only reported locally.
+var errInternal = errors.New("internal server error")
+
+// reportPanic reports a panic recovered from a service, with its stack. Call it
+// from the deferred function that recovered. With neither a logger nor an
+// ErrHandler configured it falls back to stderr, so a panic is never silent.
+func (s *Server) reportPanic(where string, v any) {
+	err := fmt.Errorf("panic in %s: %v\n%s", where, v, debug.Stack())
+	if s.conf.Logger == nil && s.conf.ErrHandler == nil {
+		fmt.Fprintf(os.Stderr, "scg: %v\n", err)
+		return
+	}
+	s.handleError(err)
 }
 
 func (s *Server) logDebug(msg string) {
@@ -510,7 +542,7 @@ func (s *Server) admitUnary(sc *serverConn, reader *serialize.Reader) {
 	// Requests that arrive after Shutdown has begun are rejected; requests
 	// admitted (running or queued) before it are drained.
 	if s.shuttingDown.Load() {
-		s.rejectUnary(sc, reader, ErrServerShuttingDown)
+		s.rejectUnary(sc, reader, ErrServerShuttingDown, ErrorCodeServerShuttingDown)
 		return
 	}
 	if sc.maxActive <= 0 {
@@ -531,7 +563,7 @@ func (s *Server) admitUnary(sc *serverConn, reader *serialize.Reader) {
 		s.unaryHandlers.add() // queued requests are drained by Shutdown too
 	default:
 		sc.reqMu.Unlock()
-		s.rejectUnary(sc, reader, ErrServerBusy)
+		s.rejectUnary(sc, reader, ErrServerBusy, ErrorCodeServerBusy)
 	}
 }
 
@@ -558,9 +590,9 @@ func (s *Server) serveUnary(sc *serverConn, reader *serialize.Reader) {
 	}
 }
 
-// rejectUnary answers a request with err without running it. It decodes only
-// enough of the frame to address the reply.
-func (s *Server) rejectUnary(sc *serverConn, reader *serialize.Reader, reason error) {
+// rejectUnary answers a request with reason (and its error code) without running
+// it. It decodes only enough of the frame to address the reply.
+func (s *Server) rejectUnary(sc *serverConn, reader *serialize.Reader, reason error, code uint8) {
 	ctx := context.Background()
 	if err := DeserializeContext(&ctx, reader); err != nil {
 		s.handleError(err)
@@ -573,7 +605,7 @@ func (s *Server) rejectUnary(sc *serverConn, reader *serialize.Reader, reason er
 	}
 	var serviceID uint64
 	_ = serialize.DeserializeUInt64(&serviceID, reader)
-	s.sendResponse(sc, requestID, serviceID, RespondWithError(requestID, reason))
+	s.sendResponse(sc, requestID, serviceID, respondWithErrorCode(requestID, reason, code))
 }
 
 // handleUnaryRequest processes a single unary request frame (prefix already
@@ -610,8 +642,21 @@ func (s *Server) handleUnaryRequest(sc *serverConn, reader *serialize.Reader) {
 		return
 	}
 
-	bs := entry.stub.HandleWrapper(ctx, entry.middleware, requestID, reader)
-	s.sendResponse(sc, requestID, serviceID, bs)
+	s.sendResponse(sc, requestID, serviceID, s.callUnary(ctx, entry, requestID, reader))
+}
+
+// callUnary runs the middleware and handler for a request and returns the
+// encoded response. A panic (which includes encoding the nil response of a
+// handler that returned nil, nil) becomes an error response, so one faulty
+// handler cannot take down the process.
+func (s *Server) callUnary(ctx context.Context, entry *serviceEntry, requestID uint64, reader *serialize.Reader) (bs []byte) {
+	defer func() {
+		if v := recover(); v != nil {
+			s.reportPanic("unary handler", v)
+			bs = RespondWithError(requestID, errInternal)
+		}
+	}()
+	return entry.stub.HandleWrapper(ctx, entry.middleware, requestID, reader)
 }
 
 // handleStreamFrame routes one inbound stream frame. OPEN spawns a handler
@@ -661,7 +706,7 @@ func (s *Server) handleStreamFrame(sc *serverConn, reader *serialize.Reader) {
 		}
 
 		if s.shuttingDown.Load() {
-			_ = conn.Send(serializeStreamClose(streamID, StreamStatusError, ErrServerShuttingDown.Error()), serviceID)
+			_ = conn.Send(serializeStreamClose(streamID, ErrorCodeServerShuttingDown, ErrServerShuttingDown.Error()), serviceID)
 			return
 		}
 		// Reject a duplicate stream id rather than orphaning the existing stream.
@@ -670,7 +715,7 @@ func (s *Server) handleStreamFrame(sc *serverConn, reader *serialize.Reader) {
 			return
 		}
 		// Enforce the per-connection concurrent-stream cap.
-		if max := s.conf.MaxConcurrentStreams; max > 0 && cs.count() >= max {
+		if !cs.startHandler(s.conf.MaxConcurrentStreams) {
 			_ = conn.Send(serializeStreamClose(streamID, StreamStatusError, "max concurrent streams exceeded"), serviceID)
 			return
 		}
@@ -688,7 +733,7 @@ func (s *Server) handleStreamFrame(sc *serverConn, reader *serialize.Reader) {
 			if st.deliver(reader) {
 				// Bounded buffer overflowed: notify the client and drop the stream.
 				_ = conn.Send(serializeStreamClose(streamID, StreamStatusError, errStreamOverflow.Error()), st.serviceID)
-				cs.remove(streamID)
+				cs.remove(st)
 			}
 		}
 
@@ -701,7 +746,7 @@ func (s *Server) handleStreamFrame(sc *serverConn, reader *serialize.Reader) {
 		// Client cancelled the stream; surface an error to the handler.
 		if st := cs.get(streamID); st != nil {
 			st.die(fmt.Errorf("stream cancelled by client"))
-			cs.remove(streamID)
+			cs.remove(st)
 		}
 
 	default:
@@ -709,48 +754,53 @@ func (s *Server) handleStreamFrame(sc *serverConn, reader *serialize.Reader) {
 	}
 }
 
-// runStreamHandler validates/authorizes the stream and runs its handler to
-// completion, then sends the terminal CLOSE frame.
+// runStreamHandler runs a stream to completion, then sends the terminal CLOSE
+// frame.
 func (s *Server) runStreamHandler(conn Connection, cs *connStreams, stream *ServerStream, methodID uint64) {
-	serviceID := stream.serviceID
-	defer cs.remove(stream.streamID)
+	defer cs.closeSent()
+	defer cs.remove(stream)
 	// Always release the stream context when the handler returns (die() already
 	// cancels with a specific cause on client cancel / connection drop; the first
 	// cause wins, so this is a no-op there and a clean release on normal exit).
 	defer stream.cancel(context.Canceled)
 
-	closeWithError := func(err error) {
-		stream.markDone()
-		_ = conn.Send(serializeStreamClose(stream.streamID, StreamStatusError, err.Error()), serviceID)
+	status, message := StreamStatusOK, ""
+	if err := s.callStream(stream, methodID); err != nil {
+		status, message = StreamStatusError, err.Error()
 	}
+	stream.markDone()
+	cs.handlerDone()
+	_ = conn.Send(serializeStreamClose(stream.streamID, status, message), stream.serviceID)
+}
 
-	entry, err := s.lookupService(serviceID)
+// callStream validates/authorizes the stream and runs its handler. A panic in
+// the middleware or the handler is returned as an error.
+func (s *Server) callStream(stream *ServerStream, methodID uint64) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			s.reportPanic("stream handler", v)
+			err = errInternal
+		}
+	}()
+
+	entry, err := s.lookupService(stream.serviceID)
 	if err != nil {
-		closeWithError(err)
-		return
+		return err
 	}
 
 	streamStub, ok := entry.stub.(streamServerStub)
 	if !ok {
-		closeWithError(fmt.Errorf("service with id %d does not support streaming", serviceID))
-		return
+		return fmt.Errorf("service with id %d does not support streaming", stream.serviceID)
 	}
 
 	// Validate/authorize once on OPEN by running the middleware chain with a
 	// sentinel request. Message-oriented middleware (e.g. auth) gates the stream.
-	if _, mwErr := ApplyHandlerChain(stream.ctx, &emptyStreamMessage{}, entry.middleware,
-		func(ctx context.Context, req Message) (Message, error) { return req, nil }); mwErr != nil {
-		closeWithError(mwErr)
-		return
+	if _, err := ApplyHandlerChain(stream.ctx, &emptyStreamMessage{}, entry.middleware,
+		func(ctx context.Context, req Message) (Message, error) { return req, nil }); err != nil {
+		return err
 	}
 
-	if herr := streamStub.HandleStreamWrapper(stream.ctx, stream, methodID); herr != nil {
-		closeWithError(herr)
-		return
-	}
-
-	stream.markDone()
-	_ = conn.Send(serializeStreamClose(stream.streamID, StreamStatusOK, ""), serviceID)
+	return streamStub.HandleStreamWrapper(stream.ctx, stream, methodID)
 }
 
 // ListenAndServe starts the transport and serves connections until Shutdown.
