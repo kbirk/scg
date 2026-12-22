@@ -1296,6 +1296,71 @@ inline void runStreamBidiTest(TestContext& ctx) {
 	printf("Stream Bidi test passed\n");
 }
 
+// Cancels streams and opens the next one on the same connection, polling with
+// tryRecv(), as a game client does when it moves between sessions. Every
+// cancellation must end the server's handler. Runs in-process and against an
+// external (cross-language) server.
+inline void runStreamCancelReopenTest(TestContext& ctx) {
+	printf("Running Stream Cancel/Reopen test...\n");
+
+	ctx.startServerWithSetup(registerStreamingServices);
+	auto client = ctx.createClient();
+	pingpong::ChatClient chat(client);
+
+	// poll returns the next message, or one with empty text once the stream has
+	// closed or nothing arrives in time.
+	auto poll = [](pingpong::Chat_ConnectStreamClient& stream) {
+		for (int i = 0; i < 3000; i++) {
+			auto r = stream.tryRecv();
+			if (r.state == scg::rpc::StreamRecvState::Message) {
+				return r.message;
+			}
+			if (r.state == scg::rpc::StreamRecvState::Closed) {
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return pingpong::ChatMessage{};
+	};
+
+	pingpong::ChatMessage msg;
+	for (int i = 0; i < 20; i++) {
+		scg::context::Context cctx;
+		auto [stream, err] = chat.connect(cctx);
+		TEST_CHECK(err == nullptr);
+		if (err) { ctx.stopServer(); return; }
+		TEST_CHECK(poll(*stream).text == "welcome");
+		msg.text = "hi";
+		TEST_CHECK(stream->send(msg) == nullptr);
+		TEST_CHECK(stream->cancel() == nullptr);
+		TEST_CHECK(stream->send(msg) != nullptr);
+	}
+
+	scg::context::Context cctx;
+	auto [stream, err] = chat.connect(cctx);
+	TEST_CHECK(err == nullptr);
+	if (err) { ctx.stopServer(); return; }
+	TEST_CHECK(poll(*stream).text == "welcome");
+	int32_t active = 0;
+	for (int i = 0; i < 300 && active != 1; i++) {
+		msg.text = "active";
+		TEST_CHECK(stream->send(msg) == nullptr);
+		auto reply = poll(*stream);
+		TEST_CHECK(reply.text == "active");
+		if (reply.text != "active") {
+			break;
+		}
+		active = reply.seq;
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	TEST_CHECK(active == 1);
+	TEST_MSG("%d handlers still running", active);
+
+	client->disconnect();
+	ctx.stopServer();
+	printf("Stream Cancel/Reopen test passed\n");
+}
+
 // A server-side handler error surfaces on the client's next recv().
 inline void runStreamServerErrorTest(TestContext& ctx) {
 	if (ctx.isUsingExternalServer()) return;
@@ -3468,6 +3533,12 @@ inline void runTestSuite(const TestSuiteConfig& config) {
 		printf("\n=== Running Stream Client-Streaming Test ===\n");
 		TestContext ctx(config.factory, id++, config.maxRetries, config.useExternalServer);
 		runStreamClientStreamingTest(ctx);
+	}
+
+	{
+		printf("\n=== Running Stream Cancel/Reopen Test ===\n");
+		TestContext ctx(config.factory, id++, config.maxRetries, config.useExternalServer);
+		runStreamCancelReopenTest(ctx);
 	}
 
 	// Tests that work with external server

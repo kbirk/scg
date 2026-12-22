@@ -231,6 +231,10 @@ func RunTestSuite(t *testing.T, config TestSuiteConfig) {
 		runStreamClientStreamingTest(t, config.Factory, port, config.UseExternalServer)
 	})
 
+	t.Run("StreamCancelReopen", func(t *testing.T) {
+		runStreamCancelReopenTest(t, config.Factory, port, config.UseExternalServer)
+	})
+
 	t.Run("Concurrency", func(t *testing.T) {
 		runConcurrencyTest(t, config.Factory, port, config.UseExternalServer)
 	})
@@ -1727,6 +1731,55 @@ func runStreamBidiTest(t *testing.T, factory TransportFactory, id int, useExtern
 	// Clean close surfaces as io.EOF.
 	_, err = stream.Recv()
 	assert.Equal(t, io.EOF, err)
+}
+
+// runStreamCancelReopenTest cancels streams and opens the next one on the same
+// connection, as a client does when it moves between sessions. Every cancellation
+// must end the server's handler, even if the client never calls Recv again.
+// Runs in-process and against an external (cross-language) server.
+func runStreamCancelReopenTest(t *testing.T, factory TransportFactory, id int, useExternalServer bool) {
+	if !useExternalServer {
+		server := newStreamingServer(t, factory, id)
+		defer server.Shutdown(context.Background())
+	}
+
+	client := rpc.NewClient(rpc.ClientConfig{
+		Transport: factory.CreateClientTransport(id),
+	})
+	defer client.Close()
+
+	c := pingpong.NewChatClient(client)
+	open := func(ctx context.Context) *pingpong.Chat_ConnectStreamClient {
+		stream, err := c.Connect(ctx)
+		require.NoError(t, err)
+		welcome, err := stream.Recv()
+		require.NoError(t, err)
+		require.Equal(t, "welcome", welcome.Text)
+		return stream
+	}
+
+	for i := 0; i < 20; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		stream := open(ctx)
+		require.NoError(t, stream.Send(&pingpong.ChatMessage{Text: "hi"}))
+		cancel()
+		assert.Error(t, stream.Send(&pingpong.ChatMessage{Text: "late"}))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream := open(ctx)
+	var active int32
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		require.NoError(t, stream.Send(&pingpong.ChatMessage{Text: "active"}))
+		reply, err := stream.Recv()
+		require.NoError(t, err)
+		require.Equal(t, "active", reply.Text)
+		if active = reply.Seq; active == 1 {
+			break
+		}
+	}
+	assert.Equal(t, int32(1), active, "handlers of cancelled streams are still running")
 }
 
 // runStreamServerErrorTest verifies a server-side handler error surfaces on the

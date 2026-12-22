@@ -6,11 +6,14 @@
 //
 //   connect (bidi):  pushes "welcome" on open, echoes "echo:<text>" per message,
 //                    a "fail" message ends the stream with an error, a "flood"
-//                    message pushes 100 messages (to exercise backpressure), and
-//                    a client half-close yields a "summary" with the echo count.
+//                    message pushes 100 messages (to exercise backpressure), an
+//                    "active" message is answered with the number of connect
+//                    handlers running, and a client half-close yields a
+//                    "summary" with the echo count.
 //   subscribe (server-streaming): pushes req.count "event-<i>" messages.
 //   upload (client-streaming):    sums message seqs and returns the total.
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <utility>
@@ -20,6 +23,12 @@
 class ChatServerImpl : public pingpong::ChatServer {
 public:
 	scg::error::Error connect(std::shared_ptr<pingpong::Chat_ConnectStreamServer> stream) override {
+		struct Active {
+			std::atomic<int32_t>& n;
+			explicit Active(std::atomic<int32_t>& c) : n(c) { n++; }
+			~Active() { n--; }
+		} scope(active_);
+
 		pingpong::ChatMessage welcome;
 		welcome.text = "welcome";
 		welcome.seq = 0;
@@ -54,6 +63,16 @@ public:
 					if (e) {
 						return e;
 					}
+				}
+				continue;
+			}
+			if (r.message.text == "active") {
+				pingpong::ChatMessage reply;
+				reply.text = "active";
+				reply.seq = active_;
+				err = stream->send(reply);
+				if (err) {
+					return err;
 				}
 				continue;
 			}
@@ -98,4 +117,7 @@ public:
 			total += r.message.seq;
 		}
 	}
+
+private:
+	std::atomic<int32_t> active_{0};
 };

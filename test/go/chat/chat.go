@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 
 	"github.com/kbirk/scg/test/scg/generated/pingpong"
 )
@@ -15,13 +16,19 @@ import (
 //
 //	Connect (bidi):  pushes "welcome" on open, echoes "echo:<text>" per message,
 //	                 a "fail" message ends the stream with an error, a "flood"
-//	                 message pushes 100 messages (to exercise backpressure), and a
-//	                 client half-close yields a final "summary" with the echo count.
+//	                 message pushes 100 messages (to exercise backpressure), an
+//	                 "active" message is answered with the number of Connect
+//	                 handlers running, and a client half-close yields a final
+//	                 "summary" with the echo count.
 //	Subscribe (server-streaming): pushes req.Count "event-<i>" messages.
 //	Upload (client-streaming):    sums message seqs and returns the total.
-type ChatServer struct{}
+type ChatServer struct {
+	active atomic.Int32
+}
 
 func (s *ChatServer) Connect(stream *pingpong.Chat_ConnectStreamServer) error {
+	s.active.Add(1)
+	defer s.active.Add(-1)
 	if err := stream.Send(&pingpong.ChatMessage{Text: "welcome", Seq: 0}); err != nil {
 		return err
 	}
@@ -43,6 +50,12 @@ func (s *ChatServer) Connect(stream *pingpong.Chat_ConnectStreamServer) error {
 				if err := stream.Send(&pingpong.ChatMessage{Text: fmt.Sprintf("flood-%d", i), Seq: int32(i)}); err != nil {
 					return err
 				}
+			}
+			continue
+		}
+		if msg.Text == "active" {
+			if err := stream.Send(&pingpong.ChatMessage{Text: "active", Seq: s.active.Load()}); err != nil {
+				return err
 			}
 			continue
 		}

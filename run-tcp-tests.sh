@@ -57,7 +57,10 @@ echo -e "${YELLOW}Running Go TCP tests (Go Client + Go Server)...${NC}"
 # now includes the no-leak and server-keepalive-healthy tests). The adversarial
 # tests (keepalive black-hole, malformed frames, server-keepalive dead-client)
 # are transport-parameterized and run both their tcp and ws subtests here.
-run_with_timeout "Go TCP tests" go test -race -v -count=1 -run "^(TestTCP|TestTCPTLS|TestKeepaliveTimeout|TestKeepaliveReconnect|TestServerKeepaliveDeadClient|TestMalformedFrames|TestGeneratedContainerRejectsOversizedLength|TestGeneratedContainerRoundTripsLargeLegitimateList)$" ./test/go/
+# This runs every test except those run elsewhere (the serialization and
+# WebSocket scripts, and the external-server steps below), so a new test cannot
+# be left out by accident.
+run_with_timeout "Go TCP tests" go test -race -v -count=1 -skip "^(TestSerialize.*|TestWebSocket|TestWebSocketTLS|Test.*ExternalServer)$" ./test/go/
 if [ $? -eq 0 ]; then
 	echo -e "${GREEN}Go TCP tests passed${NC}"
 else
