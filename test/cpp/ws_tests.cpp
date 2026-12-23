@@ -5,6 +5,10 @@
 #include "scg/ws/transport_client_tls.h"
 
 
+#ifdef __linux__
+#include <netinet/tcp.h>
+#endif
+
 #include "crash_handler.h"
 #include "raw_socket.h"
 #include "test_certs.h"
@@ -281,6 +285,80 @@ void test_ws_connect_timeout_zero_and_max() {
 	server->shutdown();
 }
 
+#ifdef __linux__
+
+namespace {
+
+// connectedSockets returns this process's connected TCP sockets that use `port`
+// on either end.
+std::vector<int> connectedSockets(int port) {
+	std::vector<int> found;
+	auto portOf = [](const sockaddr_storage& addr) {
+		if (addr.ss_family == AF_INET) {
+			return int(ntohs(reinterpret_cast<const sockaddr_in&>(addr).sin_port));
+		}
+		if (addr.ss_family == AF_INET6) {
+			return int(ntohs(reinterpret_cast<const sockaddr_in6&>(addr).sin6_port));
+		}
+		return -1;
+	};
+	for (int fd = 0; fd < 1024; fd++) {
+		sockaddr_storage local{};
+		sockaddr_storage peer{};
+		socklen_t localLen = sizeof(local);
+		socklen_t peerLen = sizeof(peer);
+		if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &localLen) != 0 ||
+			getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peerLen) != 0) {
+			continue; // not a socket, or not connected
+		}
+		if (portOf(local) == port || portOf(peer) == port) {
+			found.push_back(fd);
+		}
+	}
+	return found;
+}
+
+void checkNoDelay(TransportFactory factory, int id, int port) {
+	scg::rpc::ServerConfig cfg;
+	cfg.transport = factory.createServerTransport(id);
+	auto server = std::make_shared<scg::rpc::Server>(cfg);
+	pingpong::registerPingPongServer(server.get(), std::make_shared<PingPongServerImpl>());
+	TEST_CHECK(!server->start());
+
+	scg::rpc::ClientConfig clientConfig;
+	clientConfig.transport = factory.createClientTransport(id);
+	auto client = std::make_shared<scg::rpc::Client>(clientConfig);
+	TEST_CHECK(connectWithRetries(client, 20));
+	pingpong::PingPongClient pp(client);
+	auto c = deadlineIn(5000);
+	pingpong::PingRequest ping;
+	TEST_CHECK(pp.ping(c, ping).second == nullptr);
+
+	auto sockets = connectedSockets(port);
+	TEST_CHECK(sockets.size() == 2); // the client's end and the server's
+	TEST_MSG("%s: %zu connected sockets", factory.name.c_str(), sockets.size());
+	for (int fd : sockets) {
+		int noDelay = 0;
+		socklen_t len = sizeof(noDelay);
+		TEST_CHECK(getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, &len) == 0);
+		TEST_CHECK(noDelay != 0);
+		TEST_MSG("%s: Nagle's algorithm is on", factory.name.c_str());
+	}
+	client->disconnect();
+	server->shutdown();
+}
+
+} // namespace
+
+// Both ends disable Nagle's algorithm, which would hold a small frame back for
+// about 40 ms when the peer delays its acknowledgements.
+void test_ws_no_delay() {
+	checkNoDelay(createWebSocketTransportFactory(), 403, 18403);
+	checkNoDelay(createWebSocketTLSTransportFactory(), 403, 18503);
+}
+
+#endif // __linux__
+
 // helper method to reduce redundant test typing
 #define TEST(x) {#x, x}
 
@@ -290,5 +368,8 @@ TEST_LIST = {
 	TEST(test_wss_hostname_verification),
 	TEST(test_ws_write_queue_bound_closes_socket),
 	TEST(test_ws_connect_timeout_zero_and_max),
+#ifdef __linux__
+	TEST(test_ws_no_delay),
+#endif
 	{ NULL, NULL }
 };

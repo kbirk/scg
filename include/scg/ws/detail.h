@@ -7,6 +7,7 @@
 #include "scg/logger.h"
 
 #include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 #ifndef SCG_MINIMAL_INCLUDES
@@ -77,6 +78,18 @@ public:
 		endpoint.clear_access_channels(websocketpp::log::alevel::all);
 		endpoint.clear_error_channels(websocketpp::log::elevel::all);
 		endpoint.init_asio(io.get());
+		// Runs on every connection, client or server, before the TLS and
+		// WebSocket handshakes. Without it Nagle's algorithm holds a small frame
+		// back until the peer acknowledges the previous one, which a peer that
+		// delays its acknowledgements does only after about 40 ms.
+		endpoint.set_tcp_pre_init_handler([this](websocketpp::connection_hdl hdl) {
+			websocketpp::lib::error_code ec;
+			auto con = endpoint.get_con_from_hdl(hdl, ec);
+			if (!ec && con) {
+				asio::error_code ignored;
+				con->get_raw_socket().set_option(asio::ip::tcp::no_delay(true), ignored);
+			}
+		});
 	}
 
 	// post runs fn on the loop thread; returns false once stopped.

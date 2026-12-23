@@ -2703,10 +2703,8 @@ inline void runConnectionLeakTest(TestContext& ctx) {
 	for (int i = 0; i < N; i++) {
 		cycle();
 	}
-	// Closed connections must release their sockets. websocketpp's TLS server
-	// keeps a gracefully closed socket until its TLS shutdown completes (up to
-	// its 5 s socket-shutdown timeout, because the client waits for the server
-	// to drop TCP first), so poll rather than sample once.
+	// Closed connections must release their sockets. The server closes its end a
+	// little after the client is done, so poll rather than sample once.
 	int fdsAfter = currentFdCount();
 	int threadsAfter = currentThreadCount();
 	for (int i = 0; i < 160 && (fdsAfter > fdsBefore + 3 || threadsAfter > threadsBefore + 3); i++) {
