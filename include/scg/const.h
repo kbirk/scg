@@ -52,5 +52,12 @@ namespace rpc {
 	// ignore the extra byte and treat any status other than OK as an error.
 	constexpr uint8_t ERROR_CODE_SERVER_SHUTTING_DOWN = 0x02;
 	constexpr uint8_t ERROR_CODE_SERVER_BUSY = 0x03;
+	constexpr uint8_t ERROR_CODE_SCHEMA_MISMATCH = 0x04;
+
+	// REQUEST_CANCELLED is the status of a CLOSE frame that names a unary request
+	// instead of a stream, telling the server that the caller no longer wants the
+	// answer. Requests and streams take their ids from one sequence, and servers
+	// that predate it ignore a CLOSE for a stream they don't know.
+	constexpr uint8_t REQUEST_CANCELLED = 0x05;
 }
 }

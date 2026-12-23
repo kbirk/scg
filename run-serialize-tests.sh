@@ -54,7 +54,7 @@ mkdir -p ./test/cpp/build
 cd ./test/cpp/build
 cmake ../
 # Build only serialization-related targets
-cmake --build . -j$(nproc) --target serialize_tests --target uuid_tests --target error_tests --target macro_test --target api_fake_tests --target middleware_tests --target downstream_compat_tests --target client_unit_tests
+cmake --build . -j$(nproc) --target serialize_tests --target uuid_tests --target error_tests --target macro_test --target api_fake_tests --target middleware_tests --target downstream_compat_tests --target client_unit_tests --target rpc_unit_tests
 if [ $? -eq 0 ]; then
 	echo -e "${GREEN}C++ serialization tests built successfully${NC}"
 else
@@ -103,7 +103,7 @@ else
 	exit 1
 fi
 
-for test_bin in macro_test middleware_tests downstream_compat_tests client_unit_tests; do
+for test_bin in macro_test middleware_tests downstream_compat_tests client_unit_tests rpc_unit_tests; do
 	echo "  - $test_bin"
 	if ./$test_bin; then
 		echo -e "${GREEN}C++ $test_bin passed${NC}"

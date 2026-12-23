@@ -34,6 +34,16 @@ inline size_t streamRecvBufferSizeOrDefault(size_t size)
 	return size > 0 ? size : DEFAULT_STREAM_RECV_BUFFER_SIZE;
 }
 
+// DEFAULT_STREAM_RECV_BUFFER_BYTES bounds the same queue in bytes, since a bound
+// on the number of messages alone allows for a great deal of memory when they are
+// large.
+constexpr size_t DEFAULT_STREAM_RECV_BUFFER_BYTES = size_t(64) << 20;
+
+inline size_t streamRecvBufferBytesOrDefault(size_t size)
+{
+	return size > 0 ? size : DEFAULT_STREAM_RECV_BUFFER_BYTES;
+}
+
 // StreamRecvState is the tri-state result of a (non-blocking) receive. A frame
 // loop must distinguish "nothing yet" from "stream ended" without blocking.
 enum class StreamRecvState {
@@ -158,27 +168,31 @@ inline std::vector<uint8_t> serializeStreamClose(uint64_t streamID, uint8_t stat
 
 class StreamRecvQueue {
 public:
-	explicit StreamRecvQueue(size_t bufferSize)
+	explicit StreamRecvQueue(size_t bufferSize, size_t bufferBytes = DEFAULT_STREAM_RECV_BUFFER_BYTES)
 		: bufferSize_(bufferSize)
+		, bufferBytes_(bufferBytes)
 	{
 	}
 
 	// deliver enqueues an inbound message (positioned at its payload). Returns
 	// true if the bounded buffer overflowed, in which case the stream is now dead
-	// and the caller must notify the peer. Never blocks the producer.
+	// and the caller must notify the peer. Never blocks the producer. One message
+	// of any size is accepted when the buffer is empty.
 	bool deliver(serialize::Reader&& reader)
 	{
 		std::lock_guard<std::mutex> lock(mu_);
 		if (recvClosed_) {
 			return false;
 		}
-		if (queue_.size() >= bufferSize_) {
+		size_t size = reader.remainingBytes();
+		if (queue_.size() >= bufferSize_ || (!queue_.empty() && bytes_ + size > bufferBytes_)) {
 			dead_ = true;
 			recvClosed_ = true;
 			recvErr_ = error::Error("stream receive buffer overflow");
 			cv_.notify_all();
 			return true;
 		}
+		bytes_ += size;
 		queue_.push_back(std::move(reader));
 		cv_.notify_all();
 		return false;
@@ -219,8 +233,7 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mu_);
 		if (!queue_.empty()) {
-			out = std::move(queue_.front());
-			queue_.pop_front();
+			popLocked(out);
 			return StreamRecvState::Message;
 		}
 		if (recvClosed_) {
@@ -236,8 +249,7 @@ public:
 		std::unique_lock<std::mutex> lock(mu_);
 		cv_.wait(lock, [this]() { return !queue_.empty() || recvClosed_; });
 		if (!queue_.empty()) {
-			out = std::move(queue_.front());
-			queue_.pop_front();
+			popLocked(out);
 			return StreamRecvState::Message;
 		}
 		err = recvErr_;
@@ -245,7 +257,16 @@ public:
 	}
 
 private:
+	void popLocked(serialize::Reader& out)
+	{
+		out = std::move(queue_.front());
+		queue_.pop_front();
+		bytes_ -= out.remainingBytes(); // unread since deliver
+	}
+
 	size_t bufferSize_;
+	size_t bufferBytes_;
+	size_t bytes_ = 0; // unread bytes of the buffered messages
 	std::mutex mu_;
 	std::condition_variable cv_;
 	std::deque<serialize::Reader> queue_;
@@ -265,11 +286,11 @@ public:
 	// copy. Callables taking `const std::vector<uint8_t>&` still convert.
 	using SendFn = std::function<error::Error(std::vector<uint8_t>)>;
 
-	ClientStream(const context::Context& ctx, uint64_t streamID, SendFn sendFn, size_t bufferSize)
+	ClientStream(const context::Context& ctx, uint64_t streamID, SendFn sendFn, size_t bufferSize, size_t bufferBytes = 0)
 		: ctx_(ctx)
 		, streamID_(streamID)
 		, sendFn_(std::move(sendFn))
-		, queue_(streamRecvBufferSizeOrDefault(bufferSize))
+		, queue_(streamRecvBufferSizeOrDefault(bufferSize), streamRecvBufferBytesOrDefault(bufferBytes))
 	{
 	}
 
@@ -377,12 +398,13 @@ private:
 
 class ServerStream {
 public:
-	ServerStream(std::shared_ptr<Connection> conn, const context::Context& ctx, uint64_t streamID, size_t bufferSize)
+	ServerStream(std::shared_ptr<Connection> conn, const context::Context& ctx, uint64_t streamID, size_t bufferSize, size_t bufferBytes = 0)
 		: conn_(conn)
 		, ctx_(ctx)
 		, streamID_(streamID)
-		, queue_(streamRecvBufferSizeOrDefault(bufferSize))
+		, queue_(streamRecvBufferSizeOrDefault(bufferSize), streamRecvBufferBytesOrDefault(bufferBytes))
 	{
+		ctx_.setCancelFlag(ended_);
 	}
 
 	const context::Context& context() const
@@ -418,14 +440,36 @@ public:
 
 	// internal (called by the server demux). deliver returns true if the bounded
 	// buffer overflowed (caller must notify the peer).
-	bool deliver(serialize::Reader&& reader) { return queue_.deliver(std::move(reader)); }
+	bool deliver(serialize::Reader&& reader)
+	{
+		bool overflowed = queue_.deliver(std::move(reader));
+		if (overflowed) {
+			ended_->store(true, std::memory_order_relaxed);
+		}
+		return overflowed;
+	}
+	// reject returns err for the handler to return, and has the stream closed with
+	// code instead of STREAM_STATUS_ERROR. Called by generated code on the
+	// handler's thread.
+	error::Error reject(error::Error err, uint8_t code)
+	{
+		errorStatus_ = code;
+		return err;
+	}
+	uint8_t errorStatus() const { return errorStatus_; }
 	void halfClose() { queue_.closeRecv(nullptr); } // clean EOF; handler may still send
-	void die(error::Error err) { queue_.die(err); }
+	void die(error::Error err)
+	{
+		ended_->store(true, std::memory_order_relaxed);
+		queue_.die(err);
+	}
 
 private:
+	std::shared_ptr<std::atomic<bool>> ended_ = std::make_shared<std::atomic<bool>>(false); // seen as context().isCancelled()
 	std::shared_ptr<Connection> conn_;
 	context::Context ctx_;
 	uint64_t streamID_;
+	uint8_t errorStatus_ = STREAM_STATUS_ERROR;
 	StreamRecvQueue queue_;
 };
 

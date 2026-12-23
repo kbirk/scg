@@ -87,6 +87,9 @@ add_executable(downstream_compat_tests "downstream_compat_tests.cpp")
 # Client connect bookkeeping and deadline arithmetic (no network)
 add_executable(client_unit_tests "client_unit_tests.cpp")
 
+# RPC runtime behaviour over in-memory connections (no network)
+add_executable(rpc_unit_tests "rpc_unit_tests.cpp")
+
 # Every public header must compile on its own (built as part of `all`).
 set(SCG_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
 file(GLOB_RECURSE SCG_PUBLIC_HEADERS RELATIVE "${SCG_INCLUDE_DIR}" "${SCG_INCLUDE_DIR}/scg/*.h")

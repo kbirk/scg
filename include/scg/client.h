@@ -12,6 +12,10 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 #ifndef SCG_MINIMAL_INCLUDES
 // Kept for source compatibility with code relying on the transitive include.
@@ -40,8 +44,11 @@ enum class ConnectionStatus {
 
 struct ClientConfig {
 	std::shared_ptr<ClientTransport> transport;
-	// streamRecvBufferSize bounds each stream's inbound queue (0 = default).
+	// streamRecvBufferSize and streamRecvBufferBytes bound each stream's inbound
+	// queue, in messages (0 = 1024) and in bytes (0 = 64 MiB). A stream whose
+	// reader falls that far behind is ended with an error.
 	size_t streamRecvBufferSize = 0;
+	size_t streamRecvBufferBytes = 0;
 	// keepaliveInterval, if > 0, enables connection-level keepalive: a PING is
 	// sent after this much idle time. keepaliveTimeout is the max idle time before
 	// the connection is declared dead (defaults to 2*keepaliveInterval; a value
@@ -113,6 +120,14 @@ public:
 	// frame is sent, so no inbound frame can be missed.
 	std::pair<std::shared_ptr<ClientStream>, error::Error> openStream(const context::Context& ctx, uint64_t serviceID, uint64_t methodID)
 	{
+		return openStreamWithSchema(ctx, serviceID, methodID, 0);
+	}
+
+	// openStreamWithSchema is openStream for a method whose messages have the
+	// fingerprint schema. The stream ends with an error if the server was
+	// generated from different definitions of them. Generated clients use it.
+	std::pair<std::shared_ptr<ClientStream>, error::Error> openStreamWithSchema(const context::Context& ctx, uint64_t serviceID, uint64_t methodID, uint64_t schema)
+	{
 		std::unique_lock<std::mutex> lock(mu_);
 
 		auto err = ensureConnectedLocked(lock, connectDeadline(ctx));
@@ -134,13 +149,14 @@ public:
 			[conn](std::vector<uint8_t> bs) -> error::Error {
 				return conn->sendOwned(std::move(bs));
 			},
-			config_.streamRecvBufferSize);
+			config_.streamRecvBufferSize,
+			config_.streamRecvBufferBytes);
 
 		pruneStreamsUnsafe();
 		streams_[streamID] = stream;
 		lock.unlock();
 
-		err = conn->sendOwned(serializeStreamOpen(ctx, streamID, serviceID, methodID));
+		err = conn->sendOwned(serializeStreamOpen(ctx.forSending(false, schema), streamID, serviceID, methodID));
 		if (err) {
 			lock.lock();
 			streams_.erase(streamID);
@@ -152,25 +168,50 @@ public:
 		return std::make_pair(stream, nullptr);
 	}
 
+	// call sends a request and waits for its response, or for ctx's deadline. The
+	// deadline is sent along, so the server knows when the caller stops waiting.
 	template <typename T>
 	std::pair<serialize::Reader, error::Error> call(const context::Context& ctx, uint64_t serviceID, uint64_t methodID, const T& msg)
 	{
-		auto [future, requestID, err] = sendMessage(ctx, serviceID, methodID, msg);
+		return callWithSchema(ctx, serviceID, methodID, 0, msg);
+	}
+
+	// callWithSchema is call for a method whose messages have the fingerprint
+	// schema. It fails if the server was generated from different definitions of
+	// them. Generated clients use it.
+	template <typename T>
+	std::pair<serialize::Reader, error::Error> callWithSchema(const context::Context& ctx, uint64_t serviceID, uint64_t methodID, uint64_t schema, const T& msg)
+	{
+		PendingCall pending;
+		auto err = sendMessage(pending, ctx, serviceID, methodID, schema, msg);
 		if (err) {
 			return std::make_pair(serialize::Reader({}), err);
 		}
 
 		if (ctx.hasDeadline()) {
-			auto status = future.wait_until(ctx.getDeadline());
+			auto status = pending.response.wait_until(ctx.getDeadline());
 			if (status == std::future_status::timeout) {
 				// Remove request from map
 				std::lock_guard<std::mutex> lock(mu_);
-				requests_.erase(requestID);
+				requests_.erase(pending.requestID);
 				return std::make_pair(serialize::Reader({}), error::Error("Request timed out"));
 			}
 		}
 
-		return receiveMessage(future);
+		auto result = receiveMessage(pending.response);
+		if (result.second && ctx.hasDeadline() && std::chrono::system_clock::now() >= ctx.getDeadline()) {
+			// The server knows the deadline and may have failed the call for it.
+			result.second = error::Error("Request timed out");
+		}
+		if (!result.second && pending.schema != 0) {
+			// The server has accepted the fingerprint: calls on the same
+			// connection need not carry it any more.
+			std::lock_guard<std::mutex> lock(mu_);
+			if (pending.connection == connectionGeneration_) {
+				schemaChecked_.insert({serviceID, methodID});
+			}
+		}
+		return result;
 	}
 
 	const std::vector<scg::middleware::Middleware>& middleware()
@@ -403,6 +444,7 @@ protected:
 			connection_->close();
 		}
 		connection_ = std::move(conn);
+		schemaChecked_.clear();
 		status_ = ConnectionStatus::CONNECTED;
 
 		// Each connection gets a generation; a fail/close handler from a connection
@@ -633,59 +675,77 @@ protected:
 	}
 
 
-	template <typename T>
-	std::tuple<std::future<serialize::Reader>, uint64_t, error::Error> sendMessage(const context::Context& ctx, uint64_t serviceID, uint64_t methodID, const T& msg)
-	{
-		// Get request ID first (single lock for ID + promise registration)
+	// PendingCall is a request that has been sent.
+	struct PendingCall {
+		std::future<serialize::Reader> response;
 		uint64_t requestID = 0;
-		{
-			std::lock_guard<std::mutex> lock(mu_);
-			requestID = requestID_++;
-		}
+		uint64_t connection = 0; // generation of the connection it was sent on
+		uint64_t schema = 0;     // fingerprint sent with it (0 = none)
+	};
 
+	template <typename T>
+	error::Error sendMessage(PendingCall& pending, const context::Context& ctx, uint64_t serviceID, uint64_t methodID, uint64_t schema, const T& msg)
+	{
 		using scg::serialize::bit_size; // adl trickery
 
-		serialize::Writer writer(
-			scg::serialize::bits_to_bytes(
-				bit_size(REQUEST_PREFIX) +
-				bit_size(ctx) +
-				bit_size(requestID) +
-				bit_size(serviceID) +
-				bit_size(methodID) +
-				bit_size(msg)));
-
-		writer.write(REQUEST_PREFIX);
-		writer.write(ctx);
-		writer.write(requestID);
-		writer.write(serviceID);
-		writer.write(methodID);
-		writer.write(msg);
-
-		auto promise = std::make_shared<std::promise<serialize::Reader>>();
-		auto future = promise->get_future();
-
-		std::shared_ptr<Connection> conn;
-		{
-			std::unique_lock<std::mutex> lock(mu_);
-			auto err = ensureConnectedLocked(lock, connectDeadline(ctx));
-			if (err) {
-				return std::make_tuple(std::future<serialize::Reader>(), 0, err);
+		for (;;) {
+			{
+				std::unique_lock<std::mutex> lock(mu_);
+				// Before encoding the request, which includes the time left.
+				auto err = ensureConnectedLocked(lock, connectDeadline(ctx));
+				if (err) {
+					return err;
+				}
+				pending.requestID = requestID_++;
+				pending.connection = connectionGeneration_;
+				pending.schema = schemaChecked_.count({serviceID, methodID}) != 0 ? 0 : schema;
 			}
-			// Register before sending so the response cannot beat the
-			// registration.
-			requests_[requestID] = promise;
-			conn = connection_;
-		}
 
-		// Send without holding mu_: the I/O thread needs it to deliver responses.
-		auto err = conn->sendOwned(std::move(writer).take());
-		if (err) {
-			std::lock_guard<std::mutex> lock(mu_);
-			requests_.erase(requestID);
-			return std::make_tuple(std::future<serialize::Reader>(), 0, err);
-		}
+			context::Context sent = ctx.forSending(true, pending.schema);
+			serialize::Writer writer(
+				scg::serialize::bits_to_bytes(
+					bit_size(REQUEST_PREFIX) +
+					bit_size(sent) +
+					bit_size(pending.requestID) +
+					bit_size(serviceID) +
+					bit_size(methodID) +
+					bit_size(msg)));
 
-		return std::make_tuple(std::move(future), requestID, nullptr);
+			writer.write(REQUEST_PREFIX);
+			writer.write(sent);
+			writer.write(pending.requestID);
+			writer.write(serviceID);
+			writer.write(methodID);
+			writer.write(msg);
+
+			auto promise = std::make_shared<std::promise<serialize::Reader>>();
+			pending.response = promise->get_future();
+
+			std::shared_ptr<Connection> conn;
+			{
+				std::unique_lock<std::mutex> lock(mu_);
+				auto err = ensureConnectedLocked(lock, connectDeadline(ctx));
+				if (err) {
+					return err;
+				}
+				if (pending.connection != connectionGeneration_ && pending.schema != schema) {
+					continue; // reconnected to a server that has yet to see the fingerprint
+				}
+				pending.connection = connectionGeneration_;
+				// Register before sending so the response cannot beat the
+				// registration.
+				requests_[pending.requestID] = promise;
+				conn = connection_;
+			}
+
+			// Send without holding mu_: the I/O thread needs it to deliver responses.
+			auto err = conn->sendOwned(std::move(writer).take());
+			if (err) {
+				std::lock_guard<std::mutex> lock(mu_);
+				requests_.erase(pending.requestID);
+			}
+			return err;
+		}
 	}
 
 	std::pair<serialize::Reader, error::Error> receiveMessage(std::future<serialize::Reader>& future)
@@ -729,6 +789,10 @@ private:
 	// Bumped on each (re)connect and disconnect so stale connection handlers can
 	// be ignored.
 	uint64_t connectionGeneration_ = 0;
+
+	// Methods (service and method id) whose fingerprint the server on connection_
+	// has accepted.
+	std::set<std::pair<uint64_t, uint64_t>> schemaChecked_;
 
 	// Keepalive state.
 	std::atomic<int64_t> lastActivityNs_{0};
