@@ -102,7 +102,7 @@ func (s *blockingStreamService) HandleStreamWrapper(ctx context.Context, stream 
 // the prefix, matching how handleConnection hands frames to handleStreamFrame.
 func openFrameReader(t *testing.T, streamID, serviceID, methodID uint64) *serialize.Reader {
 	t.Helper()
-	bs := serializeStreamOpen(context.Background(), streamID, serviceID, methodID)
+	bs := serializeStreamOpen(context.Background(), streamID, serviceID, methodID, 0)
 	r := serialize.NewReader(bs)
 	var prefix [16]byte
 	require.NoError(t, DeserializePrefix(&prefix, r))

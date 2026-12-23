@@ -653,7 +653,7 @@ func TestMiddlewareAddedAfterLookupApplies(t *testing.T) {
 }
 
 func TestRecvQueueSemantics(t *testing.T) {
-	q := newRecvQueue(4)
+	q := newRecvQueue(4, 0)
 	assert.Equal(t, 0, cap(q.items), "the queue must not preallocate its bound")
 
 	readers := make([]*serialize.Reader, 5)
@@ -685,7 +685,7 @@ func TestRecvQueueSemantics(t *testing.T) {
 	assert.False(t, q.close(errors.New("again")), "close is idempotent")
 
 	// A consumer trailing the producer must not grow the buffer unboundedly.
-	q2 := newRecvQueue(8)
+	q2 := newRecvQueue(8, 0)
 	for i := 0; i < 10000; i++ {
 		_, overflow := q2.push(readers[0])
 		require.False(t, overflow)
@@ -697,11 +697,103 @@ func TestRecvQueueSemantics(t *testing.T) {
 	assert.LessOrEqual(t, cap(q2.items), 64)
 }
 
+// TestRecvQueueBoundsBytes: the queue is bounded in bytes as well as messages, but
+// always takes one message, so a limit below the size of a message only prevents
+// buffering.
+func TestRecvQueueBoundsBytes(t *testing.T) {
+	msg := func(n int) *serialize.Reader { return serialize.NewReader(make([]byte, n)) }
+	push := func(q *recvQueue, n int) bool {
+		accepted, overflow := q.push(msg(n))
+		require.NotEqual(t, accepted, overflow)
+		return accepted
+	}
+
+	q := newRecvQueue(0, 100)
+	assert.True(t, push(&q, 60))
+	assert.True(t, push(&q, 40), "exactly at the bound")
+	assert.False(t, push(&q, 1))
+	q.pop()
+	assert.True(t, push(&q, 60), "reading makes room")
+	assert.False(t, push(&q, 1))
+	q.pop()
+	q.pop()
+	assert.True(t, push(&q, 1000), "an empty queue takes a message of any size")
+	assert.False(t, push(&q, 1))
+	q.pop()
+	assert.Zero(t, q.bytes)
+
+	// Only what is left to read counts: the readers arrive part-read.
+	r := msg(150)
+	require.NoError(t, r.ReadBytes(make([]byte, 100)))
+	assert.True(t, push(&q, 50))
+	_, overflow := q.push(r)
+	assert.False(t, overflow)
+	q.pop()
+	q.pop()
+	assert.Zero(t, q.bytes)
+
+	q = newRecvQueue(0, 0)
+	assert.Equal(t, 64<<20, q.limitBytes)
+}
+
+// TestStreamByteLimitIsConfigurable: both ends apply their configured limit, end
+// the stream with the overflow error, and tell the peer.
+func TestStreamByteLimitIsConfigurable(t *testing.T) {
+	big := &rawMsg{data: make([]byte, 700)}
+
+	t.Run("server", func(t *testing.T) {
+		release := make(chan struct{})
+		handlerErr := make(chan error, 1)
+		svc := &funcStreamService{handler: func(_ int64, stream *ServerStream) error {
+			<-release
+			for {
+				if _, err := stream.Recv(); err != nil {
+					handlerErr <- err
+					return nil
+				}
+			}
+		}}
+		s := NewServer(ServerConfig{StreamRecvBufferBytes: 1000})
+		s.RegisterServer(2, "stream", svc)
+		c := newPipeClient(t, s)
+		stream, err := c.OpenStream(context.Background(), 2, 1)
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(big))
+		require.NoError(t, stream.Send(big))
+		_, err = stream.Recv()
+		assert.EqualError(t, err, "stream receive buffer overflow")
+		close(release)
+		assert.Equal(t, errStreamOverflow, waitErr(t, handlerErr, "the handler"))
+	})
+
+	t.Run("client", func(t *testing.T) {
+		sent := make(chan error, 1)
+		svc := &funcStreamService{handler: func(_ int64, stream *ServerStream) error {
+			sent <- errors.Join(stream.Send(big), stream.Send(big))
+			_, err := stream.Recv()
+			sent <- err
+			return nil
+		}}
+		s := NewServer(ServerConfig{})
+		s.RegisterServer(2, "stream", svc)
+		c := NewClient(ClientConfig{Transport: &pipeTransport{server: s}, StreamRecvBufferBytes: 1000})
+		defer c.Close()
+		stream, err := c.OpenStream(context.Background(), 2, 1)
+		require.NoError(t, err)
+		require.NoError(t, waitErr(t, sent, "the messages to be sent"))
+		require.Error(t, waitErr(t, sent, "the server to be told"))
+		_, err = stream.Recv()
+		require.NoError(t, err, "what was buffered is still delivered")
+		_, err = stream.Recv()
+		assert.Equal(t, errStreamOverflow, err)
+	})
+}
+
 func TestClientStreamRecvHonoursCancellationUnderLoad(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	clientEnd, _ := memPipe()
 	c := NewClient(ClientConfig{})
-	s := newClientStream(c, clientEnd, ctx, 1, 1, 0)
+	s := newClientStream(c, clientEnd, ctx, 1, 1, 0, 0)
 	for i := 0; i < 100; i++ {
 		s.deliver(serialize.NewReader([]byte{1}))
 	}

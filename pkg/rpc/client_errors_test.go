@@ -137,7 +137,7 @@ func TestErrorCodeIsOptional(t *testing.T) {
 		require.NoError(t, serialize.DeserializeUInt64(&id, r))
 		ch := make(chan callResult, 1)
 		ch <- callResult{reader: r}
-		_, err := c.receiveMessage(context.Background(), id, ch)
+		_, err := c.receiveMessage(context.Background(), &pendingCall{requestID: id, result: ch})
 		return err
 	}
 	for _, id := range []uint64{0, 1, 200, 1 << 20, 1 << 40, 1<<64 - 1} {
@@ -293,7 +293,7 @@ func TestStreamContextEndsStreamOnServer(t *testing.T) {
 func TestStreamCancelIsImmediate(t *testing.T) {
 	clientEnd, serverEnd := memPipe()
 	ctx, cancel := context.WithCancel(context.Background())
-	stream := newClientStream(NewClient(ClientConfig{}), clientEnd, ctx, 1, 1, 0) // no watch
+	stream := newClientStream(NewClient(ClientConfig{}), clientEnd, ctx, 1, 1, 0, 0) // no watch
 	cancel()
 	assert.ErrorIs(t, stream.Send(&rawMsg{}), ErrStreamClosed)
 	assert.NoError(t, stream.CloseSend())

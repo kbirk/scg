@@ -43,7 +43,7 @@ func FuzzServerFrames(f *testing.F) {
 	f.Add([]byte{0xDE, 0xAD, 0xBE, 0xEF}, uint8(1))
 	f.Add([]byte{0x00, 0x01, 0x00}, uint8(2))
 	f.Add(requestFrame(f, context.Background(), 3, 1, 1, []byte("hi"))[16:], uint8(1))
-	f.Add(serializeStreamOpen(context.Background(), 9, 1, 1)[16:], uint8(2))
+	f.Add(serializeStreamOpen(context.Background(), 9, 1, 1, 0)[16:], uint8(2))
 
 	f.Fuzz(func(t *testing.T, body []byte, mode uint8) {
 		s := NewServer(ServerConfig{ErrHandler: func(error) {}, MaxConcurrentStreams: 4})

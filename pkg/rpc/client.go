@@ -27,12 +27,18 @@ type Client struct {
 	requests      map[uint64]chan callResult
 	streams       map[uint64]*ClientStream
 	requestID     uint64
+	schemaChecked map[methodKey]bool // methods whose fingerprint the server on conn has accepted
 	keepaliveStop chan struct{}
 
 	lastActivity atomic.Int64 // UnixNano of the last frame received (keepalive)
 
 	middlewareMu sync.Mutex                   // serializes writers of middleware
 	middleware   atomic.Pointer[[]Middleware] // copy-on-write; read lock-free per call
+}
+
+type methodKey struct {
+	serviceID uint64
+	methodID  uint64
 }
 
 // dialCall is a single in-flight connection attempt that concurrent callers
@@ -54,8 +60,11 @@ type ClientConfig struct {
 	ErrHandler func(error)
 	middleware []Middleware
 	Logger     log.Logger
-	// StreamRecvBufferSize bounds each stream's inbound queue (0 = default).
-	StreamRecvBufferSize int
+	// StreamRecvBufferSize and StreamRecvBufferBytes bound each stream's inbound
+	// queue, in messages (0 = 1024) and in bytes (0 = 64 MiB). A stream whose
+	// reader falls that far behind is ended with an error.
+	StreamRecvBufferSize  int
+	StreamRecvBufferBytes int
 	// KeepaliveInterval, if > 0, enables connection-level keepalive: a PING is
 	// sent after this much idle time. KeepaliveTimeout is the max idle time before
 	// the connection is declared dead (defaults to 2*KeepaliveInterval; a value
@@ -277,6 +286,7 @@ func (c *Client) ensureConnected(ctx context.Context) (Connection, uint64, error
 // and keepalive goroutines. Caller holds c.mu.
 func (c *Client) attachUnsafe(conn Connection) uint64 {
 	c.conn = conn
+	c.schemaChecked = make(map[methodKey]bool)
 	c.connGen++
 	gen := c.connGen
 	c.lastActivity.Store(time.Now().UnixNano())
@@ -408,10 +418,24 @@ func (c *Client) stopKeepaliveUnsafe() {
 	}
 }
 
-func (c *Client) sendMessage(ctx context.Context, serviceID uint64, methodID uint64, msg Message) (uint64, chan callResult, error) {
+// pendingCall is a request that has been sent.
+type pendingCall struct {
+	conn      Connection
+	connGen   uint64
+	requestID uint64
+	serviceID uint64
+	methodID  uint64
+	schema    uint64 // sent with the request (0 = none)
+	result    chan callResult
+}
+
+func (c *Client) sendMessage(ctx context.Context, serviceID uint64, methodID uint64, schema uint64, msg Message) (*pendingCall, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err // too late already: don't have the server start on it
+	}
 	conn, gen, err := c.ensureConnected(ctx)
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
 
 	// Register the request before sending so the response cannot be missed.
@@ -421,16 +445,20 @@ func (c *Client) sendMessage(ctx context.Context, serviceID uint64, methodID uin
 	if c.connGen != gen {
 		// The connection was torn down between connecting and registering.
 		c.mu.Unlock()
-		return 0, nil, ErrConnectionClosed
+		return nil, ErrConnectionClosed
 	}
 	requestID := c.requestID
 	c.requestID++
 	c.requests[requestID] = ch
+	if c.schemaChecked[methodKey{serviceID, methodID}] {
+		schema = 0
+	}
 	c.mu.Unlock()
 
+	wire := newWireContext(ctx, schema)
 	size := int(serialize.BitsToBytes(
 		BitSizePrefix() +
-			BitSizeContext(ctx) +
+			wire.bitSize() +
 			serialize.BitSizeUInt64(requestID) +
 			serialize.BitSizeUInt64(serviceID) +
 			serialize.BitSizeUInt64(methodID) +
@@ -440,7 +468,7 @@ func (c *Client) sendMessage(ctx context.Context, serviceID uint64, methodID uin
 	defer putWriter(writer)
 
 	SerializePrefix(writer, RequestPrefix)
-	SerializeContext(writer, ctx)
+	wire.serialize(writer)
 	serialize.SerializeUInt64(writer, requestID)
 	serialize.SerializeUInt64(writer, serviceID)
 	serialize.SerializeUInt64(writer, methodID)
@@ -453,20 +481,39 @@ func (c *Client) sendMessage(ctx context.Context, serviceID uint64, methodID uin
 		c.mu.Unlock()
 		if IsConnectionClosed(err) {
 			c.handleConnectionClosed(gen)
-			return 0, nil, err
+			return nil, err
 		}
 		if errors.Is(err, ErrMessageTooLarge) {
 			// A local size check, not a connection failure.
-			return 0, nil, err
+			return nil, err
 		}
-		return 0, nil, c.handleError(gen, err)
+		return nil, c.handleError(gen, err)
 	}
-	return requestID, ch, nil
+	return &pendingCall{
+		conn:      conn,
+		connGen:   gen,
+		requestID: requestID,
+		serviceID: serviceID,
+		methodID:  methodID,
+		schema:    schema,
+		result:    ch,
+	}, nil
 }
 
-func (c *Client) receiveMessage(ctx context.Context, requestID uint64, ch chan callResult) (*serialize.Reader, error) {
+// markSchemaChecked records that the server has answered a call that carried the
+// fingerprint of its method's messages, so that calls on the same connection need
+// not carry it any more.
+func (c *Client) markSchemaChecked(call *pendingCall) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.connGen == call.connGen {
+		c.schemaChecked[methodKey{call.serviceID, call.methodID}] = true
+	}
+}
+
+func (c *Client) receiveMessage(ctx context.Context, call *pendingCall) (*serialize.Reader, error) {
 	select {
-	case res := <-ch:
+	case res := <-call.result:
 		if res.err != nil {
 			return nil, res.err
 		}
@@ -478,6 +525,9 @@ func (c *Client) receiveMessage(ctx context.Context, requestID uint64, ch chan c
 		}
 
 		if responseType == MessageResponse {
+			if call.schema != 0 {
+				c.markSchemaChecked(call)
+			}
 			return reader, nil
 		}
 
@@ -493,24 +543,62 @@ func (c *Client) receiveMessage(ctx context.Context, requestID uint64, ch chan c
 				return nil, fmt.Errorf("malformed error response: %w", err)
 			}
 		}
-		return nil, newRemoteError(errMsg, code)
+		return nil, lateError(ctx, newRemoteError(errMsg, code))
 	case <-ctx.Done():
 		// Context cancelled or timed out — clean up the request entry so the
 		// receive goroutine doesn't deliver to the orphaned channel.
 		c.mu.Lock()
-		delete(c.requests, requestID)
+		_, pending := c.requests[call.requestID]
+		delete(c.requests, call.requestID)
 		c.mu.Unlock()
+		if pending {
+			call.abandon(ctx)
+		}
 		return nil, ctx.Err()
 	}
 }
 
+// lateError returns the error to report for err, which the server sent. The server
+// knows ctx's deadline and usually fails the call when it passes, and that error
+// can arrive before this side's timer has fired.
+func lateError(ctx context.Context, err error) error {
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+// abandon tells the server that the caller, whose ctx is done, no longer wants
+// the answer. The server was sent ctx's deadline with the request, so it needs no
+// telling when that has passed.
+func (p *pendingCall) abandon(ctx context.Context) {
+	if _, ok := ctx.Deadline(); ok && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return
+	}
+	// Not on the caller's goroutine: a write can block behind a peer that has
+	// stopped reading, and the caller must return now.
+	go func() {
+		_ = p.conn.Send(serializeStreamClose(p.requestID, RequestCancelled, "request cancelled by client"), p.serviceID)
+	}()
+}
+
+// Call sends a request and waits for its response, or for ctx to be done. The
+// server is told of ctx's deadline and of its cancellation, so the handler's
+// context ends with ctx.
 func (c *Client) Call(ctx context.Context, serviceID uint64, methodID uint64, msg Message) (*serialize.Reader, error) {
-	requestID, ch, err := c.sendMessage(ctx, serviceID, methodID, msg)
+	return c.CallWithSchema(ctx, serviceID, methodID, 0, msg)
+}
+
+// CallWithSchema is Call for a method whose messages have the fingerprint schema.
+// It fails with ErrSchemaMismatch if the server was generated from different
+// definitions of them. Generated clients use it.
+func (c *Client) CallWithSchema(ctx context.Context, serviceID uint64, methodID uint64, schema uint64, msg Message) (*serialize.Reader, error) {
+	call, err := c.sendMessage(ctx, serviceID, methodID, schema, msg)
 	if err != nil {
 		return nil, err
 	}
 
-	return c.receiveMessage(ctx, requestID, ch)
+	return c.receiveMessage(ctx, call)
 }
 
 // OpenStream opens a bidirectional stream against the given service/method. The
@@ -520,6 +608,13 @@ func (c *Client) Call(ctx context.Context, serviceID uint64, methodID uint64, ms
 // ctx governs the whole stream, not just opening it: once it is done, the stream
 // ends on both sides.
 func (c *Client) OpenStream(ctx context.Context, serviceID uint64, methodID uint64) (*ClientStream, error) {
+	return c.OpenStreamWithSchema(ctx, serviceID, methodID, 0)
+}
+
+// OpenStreamWithSchema is OpenStream for a method whose messages have the
+// fingerprint schema. The stream ends with ErrSchemaMismatch if the server was
+// generated from different definitions of them. Generated clients use it.
+func (c *Client) OpenStreamWithSchema(ctx context.Context, serviceID uint64, methodID uint64, schema uint64) (*ClientStream, error) {
 	conn, gen, err := c.ensureConnected(ctx)
 	if err != nil {
 		return nil, err
@@ -532,11 +627,11 @@ func (c *Client) OpenStream(ctx context.Context, serviceID uint64, methodID uint
 	}
 	streamID := c.requestID
 	c.requestID++
-	stream := newClientStream(c, conn, ctx, streamID, serviceID, c.conf.StreamRecvBufferSize)
+	stream := newClientStream(c, conn, ctx, streamID, serviceID, c.conf.StreamRecvBufferSize, c.conf.StreamRecvBufferBytes)
 	c.streams[streamID] = stream
 	c.mu.Unlock()
 
-	if err := conn.Send(serializeStreamOpen(ctx, streamID, serviceID, methodID), serviceID); err != nil {
+	if err := conn.Send(serializeStreamOpen(ctx, streamID, serviceID, methodID, schema), serviceID); err != nil {
 		c.removeStream(streamID)
 		stream.die(err)
 		if IsConnectionClosed(err) {
@@ -619,7 +714,7 @@ func (c *Client) handleStreamFrame(conn Connection, reader *serialize.Reader, po
 			if message == "" {
 				message = "stream closed with error"
 			}
-			stream.die(newRemoteError(message, status))
+			stream.die(lateError(stream.ctx, newRemoteError(message, status)))
 		}
 		c.removeStream(streamID)
 

@@ -34,6 +34,11 @@ var (
 	// many queued, or (from a C++ server) when its pending-request limits are
 	// reached. The handler did not run.
 	ErrServerBusy = errors.New("server busy")
+
+	// ErrSchemaMismatch is returned to callers whose code was generated from a
+	// different definition of the method's messages than the server's, so that
+	// neither could read what the other sends. The handler did not run.
+	ErrSchemaMismatch = errors.New("schema mismatch")
 )
 
 // ForceCloser is optionally implemented by connections whose Close performs a
@@ -76,9 +81,27 @@ func newRemoteError(msg string, code uint8) error {
 		return &codedError{msg: msg, sentinel: ErrServerShuttingDown}
 	case ErrorCodeServerBusy:
 		return &codedError{msg: msg, sentinel: ErrServerBusy}
+	case ErrorCodeSchemaMismatch:
+		return &codedError{msg: msg, sentinel: ErrSchemaMismatch}
 	default:
 		return errors.New(msg)
 	}
+}
+
+// rejection is an error with which the server itself turns a call away. Unlike a
+// codedError, which a handler may have received from another server and passed on,
+// it is sent to the client with its code.
+type rejection struct {
+	codedError
+	code uint8
+}
+
+// errorCode returns the code to send with err (0 = none).
+func errorCode(err error) uint8 {
+	if r, ok := err.(*rejection); ok {
+		return r.code
+	}
+	return 0
 }
 
 // IsConnectionClosed reports whether err represents a closed connection: the

@@ -61,7 +61,14 @@ const (
 const (
 	ErrorCodeServerShuttingDown = uint8(0x02) // ErrServerShuttingDown
 	ErrorCodeServerBusy         = uint8(0x03) // ErrServerBusy
+	ErrorCodeSchemaMismatch     = uint8(0x04) // ErrSchemaMismatch
 )
+
+// RequestCancelled is the status of a CLOSE frame that names a unary request
+// instead of a stream, telling the server that the caller no longer wants the
+// answer. Requests and streams take their ids from one sequence, and servers that
+// predate it ignore a CLOSE for a stream they don't know.
+const RequestCancelled = uint8(0x05)
 
 type Message interface {
 	BitSize() int

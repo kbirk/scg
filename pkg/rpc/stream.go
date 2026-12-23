@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/kbirk/scg/pkg/serialize"
 )
@@ -16,6 +17,11 @@ import (
 // loop are never blocked. This is the v1 backpressure policy (windowed flow
 // control is a non-goal). Configurable via ClientConfig/ServerConfig.
 const defaultStreamRecvBufferSize = 1024
+
+// defaultStreamRecvBufferBytes bounds the same queue in bytes, since a bound on
+// the number of messages alone allows for a great deal of memory when they are
+// large.
+const defaultStreamRecvBufferBytes = 64 << 20
 
 // ErrStreamClosed is returned by Send once the stream has terminated, and by a
 // server stream's Recv once its handler has returned.
@@ -32,27 +38,39 @@ func streamRecvBufferSizeOrDefault(size int) int {
 	return size
 }
 
-// recvQueue is a stream's bounded inbound message queue. It grows lazily (a
-// stream that exchanges a handful of messages never allocates the full bound)
-// while keeping the overflow semantics of a channel with capacity `limit`:
-// deliver fails once `limit` messages are buffered. Buffered messages are always
-// returned before the terminal status.
-type recvQueue struct {
-	mu     sync.Mutex
-	items  []*serialize.Reader
-	head   int
-	limit  int
-	closed bool          // terminal status set (no further deliveries)
-	err    error         // terminal status (io.EOF or an error)
-	notify chan struct{} // capacity 1: "items may be available"
-	done   chan struct{} // closed when the terminal status is set
+// streamRecvBufferBytesOrDefault normalizes a configured buffer size in bytes.
+func streamRecvBufferBytesOrDefault(size int) int {
+	if size <= 0 {
+		return defaultStreamRecvBufferBytes
+	}
+	return size
 }
 
-func newRecvQueue(limit int) recvQueue {
+// recvQueue is a stream's bounded inbound message queue. It grows lazily (a
+// stream that exchanges a handful of messages never allocates the full bound).
+// Deliver fails once `limit` messages are buffered, or when a message would take
+// the bytes buffered past `limitBytes`; one message of any size is accepted when
+// the queue is empty. Buffered messages are always returned before the terminal
+// status.
+type recvQueue struct {
+	mu         sync.Mutex
+	items      []*serialize.Reader
+	head       int
+	bytes      int // unread bytes of the buffered messages
+	limit      int
+	limitBytes int
+	closed     bool          // terminal status set (no further deliveries)
+	err        error         // terminal status (io.EOF or an error)
+	notify     chan struct{} // capacity 1: "items may be available"
+	done       chan struct{} // closed when the terminal status is set
+}
+
+func newRecvQueue(limit int, limitBytes int) recvQueue {
 	return recvQueue{
-		limit:  streamRecvBufferSizeOrDefault(limit),
-		notify: make(chan struct{}, 1),
-		done:   make(chan struct{}),
+		limit:      streamRecvBufferSizeOrDefault(limit),
+		limitBytes: streamRecvBufferBytesOrDefault(limitBytes),
+		notify:     make(chan struct{}, 1),
+		done:       make(chan struct{}),
 	}
 }
 
@@ -71,10 +89,12 @@ func (q *recvQueue) push(r *serialize.Reader) (accepted bool, overflow bool) {
 		q.mu.Unlock()
 		return false, false
 	}
-	if len(q.items)-q.head >= q.limit {
+	size := r.RemainingBytes()
+	if n := len(q.items) - q.head; n >= q.limit || (n > 0 && size > q.limitBytes-q.bytes) {
 		q.mu.Unlock()
 		return false, true
 	}
+	q.bytes += size
 	if q.head > 0 && q.head >= len(q.items)/2 && len(q.items) == cap(q.items) {
 		// Compact before growing so a consumer that trails the producer does
 		// not grow the backing array without bound.
@@ -96,6 +116,7 @@ func (q *recvQueue) pop() (r *serialize.Reader, err error, ok bool) {
 	defer q.mu.Unlock()
 	if q.head < len(q.items) {
 		r = q.items[q.head]
+		q.bytes -= r.RemainingBytes() // unread since push
 		q.items[q.head] = nil
 		q.head++
 		if q.head == len(q.items) {
@@ -249,12 +270,13 @@ func (c *connStreams) terminateAll(err error) {
 // Frame serialization
 // ----------------------------------------------------------------------------
 
-func serializeStreamOpen(ctx context.Context, streamID uint64, serviceID uint64, methodID uint64) []byte {
+func serializeStreamOpen(ctx context.Context, streamID uint64, serviceID uint64, methodID uint64, schema uint64) []byte {
+	wire := newWireContext(ctx, schema)
 	size := serialize.BitsToBytes(
 		BitSizePrefix() +
 			serialize.BitSizeUInt64(streamID) +
 			serialize.BitSizeUInt8(StreamFrameOpen) +
-			BitSizeContext(ctx) +
+			wire.bitSize() +
 			serialize.BitSizeUInt64(serviceID) +
 			serialize.BitSizeUInt64(methodID))
 
@@ -262,7 +284,7 @@ func serializeStreamOpen(ctx context.Context, streamID uint64, serviceID uint64,
 	SerializePrefix(writer, StreamPrefix)
 	serialize.SerializeUInt64(writer, streamID)
 	serialize.SerializeUInt8(writer, StreamFrameOpen)
-	SerializeContext(writer, ctx)
+	wire.serialize(writer)
 	serialize.SerializeUInt64(writer, serviceID)
 	serialize.SerializeUInt64(writer, methodID)
 	return writer.Bytes()
@@ -353,14 +375,14 @@ type ClientStream struct {
 	stopWatch  func() bool // releases watchContext's hold on ctx
 }
 
-func newClientStream(client *Client, conn Connection, ctx context.Context, streamID uint64, serviceID uint64, bufferSize int) *ClientStream {
+func newClientStream(client *Client, conn Connection, ctx context.Context, streamID uint64, serviceID uint64, bufferSize int, bufferBytes int) *ClientStream {
 	return &ClientStream{
 		client:    client,
 		conn:      conn,
 		streamID:  streamID,
 		serviceID: serviceID,
 		ctx:       ctx,
-		recv:      newRecvQueue(bufferSize),
+		recv:      newRecvQueue(bufferSize, bufferBytes),
 	}
 }
 
@@ -505,7 +527,9 @@ type ServerStream struct {
 	dead bool // whole stream is dead (Send fails)
 }
 
-func newServerStream(conn Connection, ctx context.Context, streamID uint64, serviceID uint64, bufferSize int) *ServerStream {
+// newServerStream creates a stream whose OPEN allowed it the given time (0 = no
+// limit).
+func newServerStream(conn Connection, ctx context.Context, timeout time.Duration, streamID uint64, serviceID uint64, bufferSize int, bufferBytes int) *ServerStream {
 	// Wrap the OPEN context so the stream's death (client cancel / connection
 	// drop) cancels it. A push-only handler — one that only Sends and never
 	// Recvs (e.g. a chat presence pump fed by a broadcast channel) — would
@@ -513,14 +537,27 @@ func newServerStream(conn Connection, ctx context.Context, streamID uint64, serv
 	// select on Context().Done() instead. Metadata on the OPEN context (the
 	// authenticated identity) is preserved.
 	ctx, cancel := context.WithCancelCause(ctx)
-	return &ServerStream{
+	s := &ServerStream{
 		conn:      conn,
 		streamID:  streamID,
 		serviceID: serviceID,
 		ctx:       ctx,
 		cancel:    cancel,
-		recv:      newRecvQueue(bufferSize),
+		recv:      newRecvQueue(bufferSize, bufferBytes),
 	}
+	if timeout > 0 {
+		var stop context.CancelFunc
+		s.ctx, stop = context.WithTimeout(ctx, timeout)
+		// The client ends the stream at its deadline too, but its CLOSE may be
+		// lost with the connection.
+		context.AfterFunc(s.ctx, func() {
+			stop()
+			if errors.Is(s.ctx.Err(), context.DeadlineExceeded) {
+				s.die(context.DeadlineExceeded)
+			}
+		})
+	}
+	return s
 }
 
 // Context returns a context that carries the OPEN metadata (e.g. the

@@ -54,8 +54,11 @@ type ServerConfig struct {
 	Transport  ServerTransport
 	ErrHandler func(error)
 	Logger     log.Logger
-	// StreamRecvBufferSize bounds each stream's inbound queue (0 = default).
-	StreamRecvBufferSize int
+	// StreamRecvBufferSize and StreamRecvBufferBytes bound each stream's inbound
+	// queue, in messages (0 = 1024) and in bytes (0 = 64 MiB). A stream whose
+	// handler falls that far behind is ended with an error.
+	StreamRecvBufferSize  int
+	StreamRecvBufferBytes int
 	// MaxConcurrentStreams caps the streams per connection (0 = unlimited). A
 	// stream counts until its handler returns, even if the client has already
 	// cancelled it, so the cap bounds the handlers a connection can have running.
@@ -76,6 +79,12 @@ type ServerConfig struct {
 	// goroutines and stream buffers.
 	KeepaliveInterval time.Duration
 	KeepaliveTimeout  time.Duration
+	// AllowSchemaMismatch serves calls from clients that were generated from
+	// different definitions of the method's messages, instead of rejecting them
+	// with ErrSchemaMismatch. The encoding does not describe itself, so this only
+	// works for changes both sides happen to read the same way, such as renaming a
+	// field; anything else is misread, usually without an error.
+	AllowSchemaMismatch bool
 }
 
 type serverStub interface {
@@ -129,7 +138,7 @@ func (a *activity) wait(ctx context.Context) error {
 // serverConn is the per-connection state.
 type serverConn struct {
 	conn    Connection
-	ctx     context.Context // cancelled when the connection goes away
+	ctx     context.Context // for streams; cancelled when the connection goes away
 	cancel  context.CancelFunc
 	streams *connStreams
 
@@ -138,9 +147,69 @@ type serverConn struct {
 	maxActive int
 	reqMu     sync.Mutex
 	active    int
-	queue     []*serialize.Reader
+	queue     []*unaryRequest
+	requests  map[uint64]*unaryRequest // admitted and not finished, by id
+	gone      bool                     // the connection has been closed
 
 	pongInFlight atomic.Bool
+}
+
+// unaryRequest is a unary request whose header has been read.
+type unaryRequest struct {
+	id     uint64
+	ctx    context.Context
+	cancel context.CancelFunc
+	reader *serialize.Reader // positioned at the service id
+}
+
+// trackLocked gives an admitted request a context that ends with the connection,
+// when the client cancels the request, or once timeout has passed (0 = no limit).
+// It is not derived from sc.ctx, as registering with a parent shared by every
+// request of the connection costs more than finding it through sc.requests.
+// Caller holds sc.reqMu.
+func (sc *serverConn) trackLocked(req *unaryRequest, timeout time.Duration) {
+	if timeout > 0 {
+		req.ctx, req.cancel = context.WithTimeout(req.ctx, timeout)
+	} else {
+		req.ctx, req.cancel = context.WithCancel(req.ctx)
+	}
+	if sc.gone {
+		req.cancel()
+	}
+	sc.requests[req.id] = req
+}
+
+// cancelAll ends the contexts of the connection's streams and requests, and of
+// any request still to come.
+func (sc *serverConn) cancelAll() {
+	sc.cancel()
+	sc.reqMu.Lock()
+	defer sc.reqMu.Unlock()
+	sc.gone = true
+	for _, req := range sc.requests {
+		req.cancel()
+	}
+}
+
+// finish releases a tracked request.
+func (sc *serverConn) finish(req *unaryRequest) {
+	sc.reqMu.Lock()
+	if sc.requests[req.id] == req { // unless the client reused the id
+		delete(sc.requests, req.id)
+	}
+	sc.reqMu.Unlock()
+	req.cancel()
+}
+
+// cancelRequest cancels the context of the request with the given id, if it is
+// queued or running.
+func (sc *serverConn) cancelRequest(id uint64) {
+	sc.reqMu.Lock()
+	req := sc.requests[id]
+	sc.reqMu.Unlock()
+	if req != nil {
+		req.cancel()
+	}
 }
 
 func newServerConn(conn Connection, maxRequests int) *serverConn {
@@ -151,20 +220,21 @@ func newServerConn(conn Connection, maxRequests int) *serverConn {
 		cancel:    cancel,
 		streams:   newConnStreams(),
 		maxActive: maxRequests,
+		requests:  make(map[uint64]*unaryRequest),
 	}
 }
 
-// close cancels the connection's context and closes the transport connection,
-// unblocking its read loop.
+// close cancels the contexts of the connection's handlers and closes the transport
+// connection, unblocking its read loop.
 func (sc *serverConn) close() {
-	sc.cancel()
+	sc.cancelAll()
 	sc.conn.Close()
 }
 
 // forceClose closes the connection immediately, skipping any graceful close
 // handshake the transport would otherwise attempt.
 func (sc *serverConn) forceClose() {
-	sc.cancel()
+	sc.cancelAll()
 	if fc, ok := sc.conn.(ForceCloser); ok {
 		fc.ForceClose()
 		return
@@ -174,7 +244,7 @@ func (sc *serverConn) forceClose() {
 
 // RespondWithError encodes an error response with err's text.
 func RespondWithError(requestID uint64, err error) []byte {
-	return respondWithErrorCode(requestID, err, 0)
+	return respondWithErrorCode(requestID, err, errorCode(err))
 }
 
 // respondWithErrorCode is RespondWithError for a rejection made by the server
@@ -536,43 +606,68 @@ func (s *Server) sendResponse(sc *serverConn, requestID uint64, serviceID uint64
 	sc.close()
 }
 
+// receiveContext reads the context of a call that has just arrived into ctx and
+// returns the time allowed for the call (0 = no limit).
+func (s *Server) receiveContext(ctx *context.Context, reader *serialize.Reader) (time.Duration, error) {
+	info, err := deserializeContext(ctx, reader)
+	if err == nil && info.schema != 0 && !s.conf.AllowSchemaMismatch {
+		*ctx = context.WithValue(*ctx, schemaContextKey{}, info.schema) // for CheckSchema
+	}
+	return info.timeout, err
+}
+
 // admitUnary starts, queues, or rejects an inbound unary request without
 // blocking the connection's read loop.
 func (s *Server) admitUnary(sc *serverConn, reader *serialize.Reader) {
+	// The header is read here rather than by the handler's goroutine so that a
+	// cancellation, which this loop reads later, always finds its request, and so
+	// that the time a request spends queued counts towards its deadline.
+	req := &unaryRequest{ctx: context.Background(), reader: reader}
+	timeout, err := s.receiveContext(&req.ctx, reader)
+	if err != nil {
+		// The request id follows the context on the wire, so there is no way
+		// to address a reply.
+		s.handleError(err)
+		return
+	}
+	if err := serialize.DeserializeUInt64(&req.id, reader); err != nil {
+		s.handleError(err)
+		return
+	}
+
 	// Requests that arrive after Shutdown has begun are rejected; requests
 	// admitted (running or queued) before it are drained.
 	if s.shuttingDown.Load() {
-		s.rejectUnary(sc, reader, ErrServerShuttingDown, ErrorCodeServerShuttingDown)
-		return
-	}
-	if sc.maxActive <= 0 {
-		s.unaryHandlers.add()
-		go s.serveUnary(sc, reader)
+		s.rejectUnary(sc, req, ErrServerShuttingDown, ErrorCodeServerShuttingDown)
 		return
 	}
 	sc.reqMu.Lock()
 	switch {
-	case sc.active < sc.maxActive:
-		sc.active++
+	case sc.maxActive <= 0 || sc.active < sc.maxActive:
+		if sc.maxActive > 0 {
+			sc.active++
+		}
+		sc.trackLocked(req, timeout)
 		sc.reqMu.Unlock()
 		s.unaryHandlers.add()
-		go s.serveUnary(sc, reader)
+		go s.serveUnary(sc, req)
 	case len(sc.queue) < sc.maxActive:
-		sc.queue = append(sc.queue, reader)
+		sc.queue = append(sc.queue, req)
+		sc.trackLocked(req, timeout)
 		sc.reqMu.Unlock()
 		s.unaryHandlers.add() // queued requests are drained by Shutdown too
 	default:
 		sc.reqMu.Unlock()
-		s.rejectUnary(sc, reader, ErrServerBusy, ErrorCodeServerBusy)
+		s.rejectUnary(sc, req, ErrServerBusy, ErrorCodeServerBusy)
 	}
 }
 
 // serveUnary runs a unary request and then, with MaxConcurrentRequests set,
 // any queued requests in FIFO order on the same goroutine. It is a plain
 // method rather than a closure to avoid a per-request allocation.
-func (s *Server) serveUnary(sc *serverConn, reader *serialize.Reader) {
+func (s *Server) serveUnary(sc *serverConn, req *unaryRequest) {
 	for {
-		s.handleUnaryRequest(sc, reader)
+		s.handleUnaryRequest(sc, req)
 		s.unaryHandlers.done()
 		if sc.maxActive <= 0 {
 			return
@@ -583,7 +678,7 @@ func (s *Server) serveUnary(sc *serverConn, reader *serialize.Reader) {
 			sc.reqMu.Unlock()
 			return
 		}
-		reader = sc.queue[0]
+		req = sc.queue[0]
 		sc.queue[0] = nil
 		sc.queue = sc.queue[1:]
 		sc.reqMu.Unlock()
@@ -591,58 +686,38 @@ func (s *Server) serveUnary(sc *serverConn, reader *serialize.Reader) {
 }
 
 // rejectUnary answers a request with reason (and its error code) without running
-// it. It decodes only enough of the frame to address the reply.
-func (s *Server) rejectUnary(sc *serverConn, reader *serialize.Reader, reason error, code uint8) {
-	ctx := context.Background()
-	if err := DeserializeContext(&ctx, reader); err != nil {
-		s.handleError(err)
-		return
-	}
-	var requestID uint64
-	if err := serialize.DeserializeUInt64(&requestID, reader); err != nil {
-		s.handleError(err)
-		return
-	}
+// it.
+func (s *Server) rejectUnary(sc *serverConn, req *unaryRequest, reason error, code uint8) {
 	var serviceID uint64
-	_ = serialize.DeserializeUInt64(&serviceID, reader)
-	s.sendResponse(sc, requestID, serviceID, respondWithErrorCode(requestID, reason, code))
+	_ = serialize.DeserializeUInt64(&serviceID, req.reader)
+	s.sendResponse(sc, req.id, serviceID, respondWithErrorCode(req.id, reason, code))
 }
 
-// handleUnaryRequest processes a single unary request frame (prefix already
-// consumed) and writes the response. Once the request id is known, every
+// handleUnaryRequest runs an admitted request and writes the response. Every
 // failure is reported back to the caller as an error response.
-func (s *Server) handleUnaryRequest(sc *serverConn, reader *serialize.Reader) {
-	// The handler context derives from the connection's context, so it is
-	// cancelled if the client disconnects mid-request.
-	ctx := sc.ctx
-	if err := DeserializeContext(&ctx, reader); err != nil {
-		// The request id follows the context on the wire, so there is no way
-		// to address a reply.
-		s.handleError(err)
-		return
-	}
+func (s *Server) handleUnaryRequest(sc *serverConn, req *unaryRequest) {
+	serviceID, response := s.runUnary(req)
+	sc.finish(req) // before a write that may block
+	s.sendResponse(sc, req.id, serviceID, response)
+}
 
-	var requestID uint64
-	if err := serialize.DeserializeUInt64(&requestID, reader); err != nil {
+// runUnary returns a request's service id and encoded response.
+func (s *Server) runUnary(req *unaryRequest) (serviceID uint64, response []byte) {
+	if err := serialize.DeserializeUInt64(&serviceID, req.reader); err != nil {
 		s.handleError(err)
-		return
+		return 0, RespondWithError(req.id, fmt.Errorf("malformed request: %w", err))
 	}
-
-	var serviceID uint64
-	if err := serialize.DeserializeUInt64(&serviceID, reader); err != nil {
-		s.handleError(err)
-		s.sendResponse(sc, requestID, 0, RespondWithError(requestID, fmt.Errorf("malformed request: %w", err)))
-		return
+	if err := req.ctx.Err(); err != nil {
+		// Cancelled, expired or disconnected while queued: nobody is waiting for
+		// the answer, so don't do the work.
+		return serviceID, RespondWithError(req.id, err)
 	}
-
 	entry, err := s.lookupService(serviceID)
 	if err != nil {
 		s.handleError(err)
-		s.sendResponse(sc, requestID, serviceID, RespondWithError(requestID, err))
-		return
+		return serviceID, RespondWithError(req.id, err)
 	}
-
-	s.sendResponse(sc, requestID, serviceID, s.callUnary(ctx, entry, requestID, reader))
+	return serviceID, s.callUnary(req.ctx, entry, req.id, req.reader)
 }
 
 // callUnary runs the middleware and handler for a request and returns the
@@ -689,8 +764,9 @@ func (s *Server) handleStreamFrame(sc *serverConn, reader *serialize.Reader) {
 
 	switch frameKind {
 	case StreamFrameOpen:
-		ctx := context.Context(sc.ctx)
-		if err := DeserializeContext(&ctx, reader); err != nil {
+		ctx := sc.ctx
+		timeout, err := s.receiveContext(&ctx, reader)
+		if err != nil {
 			s.handleError(err)
 			return
 		}
@@ -720,7 +796,7 @@ func (s *Server) handleStreamFrame(sc *serverConn, reader *serialize.Reader) {
 			return
 		}
 
-		stream := newServerStream(conn, ctx, streamID, serviceID, s.conf.StreamRecvBufferSize)
+		stream := newServerStream(conn, ctx, timeout, streamID, serviceID, s.conf.StreamRecvBufferSize, s.conf.StreamRecvBufferBytes)
 		cs.add(streamID, stream)
 		s.streamHandlers.add()
 		go func() {
@@ -743,6 +819,11 @@ func (s *Server) handleStreamFrame(sc *serverConn, reader *serialize.Reader) {
 		}
 
 	case StreamFrameClose:
+		var status uint8
+		if err := serialize.DeserializeUInt8(&status, reader); err == nil && status == RequestCancelled {
+			sc.cancelRequest(streamID)
+			return
+		}
 		// Client cancelled the stream; surface an error to the handler.
 		if st := cs.get(streamID); st != nil {
 			st.die(fmt.Errorf("stream cancelled by client"))
@@ -767,6 +848,9 @@ func (s *Server) runStreamHandler(conn Connection, cs *connStreams, stream *Serv
 	status, message := StreamStatusOK, ""
 	if err := s.callStream(stream, methodID); err != nil {
 		status, message = StreamStatusError, err.Error()
+		if code := errorCode(err); code != 0 {
+			status = code
+		}
 	}
 	stream.markDone()
 	cs.handlerDone()
