@@ -1,13 +1,18 @@
 #pragma once
 
-// Test-only helpers for misbehaving peers (Linux/POSIX sockets). Not part of
-// the runtime.
+// Test-only helpers for misbehaving peers (POSIX sockets or Winsock). Not part
+// of the runtime.
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -17,10 +22,54 @@
 
 namespace rawtest {
 
+#ifdef _WIN32
+using Socket = SOCKET;
+constexpr Socket NO_SOCKET = INVALID_SOCKET;
+constexpr int SEND_FLAGS = 0;
+constexpr int SHUTDOWN_WRITE = SD_SEND;
+inline void startSockets() {
+	static const int started = [] {
+		WSADATA data;
+		return WSAStartup(MAKEWORD(2, 2), &data);
+	}();
+	(void)started;
+}
+inline void closeSocket(Socket s) { ::closesocket(s); }
+#else
+using Socket = int;
+constexpr Socket NO_SOCKET = -1;
+constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+constexpr int SHUTDOWN_WRITE = SHUT_WR;
+inline void startSockets() {}
+inline void closeSocket(Socket s) { ::close(s); }
+#endif
+
+// readable waits up to timeoutMs for data, EOF or an error.
+inline bool readable(Socket s, int timeoutMs) {
+	pollfd p{};
+	p.fd = s;
+	p.events = POLLIN;
+#ifdef _WIN32
+	return ::WSAPoll(&p, 1, timeoutMs) > 0;
+#else
+	return ::poll(&p, 1, timeoutMs) > 0;
+#endif
+}
+
+// recvSome reads up to size bytes; 0 or less means EOF or an error.
+inline int recvSome(Socket s, uint8_t* data, size_t size) {
+#ifdef _WIN32
+	return ::recv(s, reinterpret_cast<char*>(data), static_cast<int>(size), 0);
+#else
+	return static_cast<int>(::recv(s, data, size, 0));
+#endif
+}
+
 // RawSocket is a plain blocking TCP client used to misbehave on purpose.
 class RawSocket {
 public:
 	explicit RawSocket(int port) {
+		startSockets();
 		fd_ = socket(AF_INET, SOCK_STREAM, 0);
 		sockaddr_in addr{};
 		addr.sin_family = AF_INET;
@@ -35,17 +84,17 @@ public:
 		}
 	}
 	~RawSocket() {
-		if (fd_ >= 0) {
-			::close(fd_);
+		if (fd_ != NO_SOCKET) {
+			closeSocket(fd_);
 		}
 	}
 	bool connected() const { return connected_; }
-	int fd() const { return fd_; }
-	void setRecvBuffer(int bytes) { setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)); }
+	Socket fd() const { return fd_; }
+	void setRecvBuffer(int bytes) { setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes)); }
 	bool write(const std::vector<uint8_t>& data) {
 		size_t off = 0;
 		while (off < data.size()) {
-			ssize_t n = ::send(fd_, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+			auto n = ::send(fd_, reinterpret_cast<const char*>(data.data()) + off, static_cast<int>(data.size() - off), SEND_FLAGS);
 			if (n <= 0) {
 				return false;
 			}
@@ -53,26 +102,49 @@ public:
 		}
 		return true;
 	}
-	void shutdownWrite() { ::shutdown(fd_, SHUT_WR); }
+	void shutdownWrite() { ::shutdown(fd_, SHUTDOWN_WRITE); }
 	// waitClosed reads (discarding) until the peer closes or timeoutMs passes.
 	bool waitClosed(int timeoutMs) {
 		auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 		uint8_t buf[4096];
 		while (std::chrono::steady_clock::now() < deadline) {
-			pollfd p{fd_, POLLIN, 0};
-			int r = ::poll(&p, 1, 50);
-			if (r > 0) {
-				ssize_t n = ::recv(fd_, buf, sizeof(buf), 0);
-				if (n <= 0) {
-					return true;
-				}
+			if (readable(fd_, 50) && recvSome(fd_, buf, sizeof(buf)) <= 0) {
+				return true;
 			}
 		}
 		return false;
 	}
+	// readFrame reads one length-prefixed frame's payload; empty on timeout or close.
+	std::vector<uint8_t> readFrame(int timeoutMs) {
+		std::vector<uint8_t> header(4);
+		if (!readFull(header, timeoutMs)) {
+			return {};
+		}
+		std::vector<uint8_t> payload((size_t(header[0]) << 24) | (size_t(header[1]) << 16) | (size_t(header[2]) << 8) | size_t(header[3]));
+		return readFull(payload, timeoutMs) ? payload : std::vector<uint8_t>{};
+	}
 
 private:
-	int fd_ = -1;
+	bool readFull(std::vector<uint8_t>& out, int timeoutMs) {
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+		size_t off = 0;
+		while (off < out.size()) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				return false;
+			}
+			if (!readable(fd_, 50)) {
+				continue;
+			}
+			int n = recvSome(fd_, out.data() + off, out.size() - off);
+			if (n <= 0) {
+				return false;
+			}
+			off += size_t(n);
+		}
+		return true;
+	}
+
+	Socket fd_ = NO_SOCKET;
 	bool connected_ = false;
 };
 
@@ -88,20 +160,19 @@ inline std::vector<uint8_t> framed(const std::vector<uint8_t>& payload) {
 }
 
 // readHeaders reads until the end of an HTTP header block ("\r\n\r\n").
-inline std::string readHttpHeaders(int fd, int timeoutMs)
+inline std::string readHttpHeaders(Socket fd, int timeoutMs)
 {
 	std::string out;
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-	char c = 0;
+	uint8_t c = 0;
 	while (std::chrono::steady_clock::now() < deadline) {
-		pollfd p{fd, POLLIN, 0};
-		if (::poll(&p, 1, 50) <= 0) {
+		if (!readable(fd, 50)) {
 			continue;
 		}
-		if (::recv(fd, &c, 1, 0) != 1) {
+		if (recvSome(fd, &c, 1) != 1) {
 			break;
 		}
-		out.push_back(c);
+		out.push_back(static_cast<char>(c));
 		if (out.size() >= 4 && out.compare(out.size() - 4, 4, "\r\n\r\n") == 0) {
 			break;
 		}

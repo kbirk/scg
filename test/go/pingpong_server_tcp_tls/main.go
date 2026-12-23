@@ -65,6 +65,7 @@ func main() {
 			fmt.Println("Server error handler:", err)
 		},
 	})
+	server.Middleware(chat.ProbeMiddleware)
 	pingpong.RegisterPingPongServer(server, &pingpongServer{})
 	pingpong.RegisterChatServer(server, &chat.ChatServer{})
 

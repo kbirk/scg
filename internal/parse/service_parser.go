@@ -15,7 +15,10 @@ var (
 type ServiceMethodDefinition struct {
 	// ID is the wire method ID, assigned after resolution as the FNV-1a hash
 	// of the package-qualified "pkg.Service/Method" name.
-	ID             uint64
+	ID uint64
+	// Schema is the fingerprint of the method's request and response types,
+	// assigned after resolution; see schemaHasher.
+	Schema         uint64
 	Name           string
 	Argument       *DataTypeDefinition
 	ArgumentStream bool

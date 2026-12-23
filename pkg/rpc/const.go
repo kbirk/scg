@@ -52,6 +52,24 @@ const (
 	StreamStatusError = uint8(0x01)
 )
 
+// Error codes identify rejections made by the server itself, so the client can
+// return the matching sentinel error. A unary error response carries its code in
+// one byte after the message; a stream CLOSE carries it as the status. Peers that
+// predate the codes ignore the extra byte and treat any status other than OK as
+// an error, and a response without a code is a plain error. An error returned by
+// a handler never carries a code: these mean the request did not run.
+const (
+	ErrorCodeServerShuttingDown = uint8(0x02) // ErrServerShuttingDown
+	ErrorCodeServerBusy         = uint8(0x03) // ErrServerBusy
+	ErrorCodeSchemaMismatch     = uint8(0x04) // ErrSchemaMismatch
+)
+
+// RequestCancelled is the status of a CLOSE frame that names a unary request
+// instead of a stream, telling the server that the caller no longer wants the
+// answer. Requests and streams take their ids from one sequence, and servers that
+// predate it ignore a CLOSE for a stream they don't know.
+const RequestCancelled = uint8(0x05)
+
 type Message interface {
 	BitSize() int
 	ToJSON() ([]byte, error)

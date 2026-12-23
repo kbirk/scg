@@ -31,7 +31,7 @@ go install github.com/kbirk/scg/cmd/scg-cpp@latest
 -   TCP: [asio](https://think-async.com/Asio/AsioStandalone)
 -   SSL: [openssl](https://github.com/openssl/openssl)
 
-The headers require C++17 and build with GCC and MSVC 2022 (C++17 or C++20, `/permissive-`), with or without `NOMINMAX` / `WIN32_LEAN_AND_MEAN`. scg's own headers and the code it generates produce no MSVC warnings at `/W4`. websocketpp still triggers a few inside the standard library when the WebSocket transport is used.
+The headers require C++17 and build with GCC and MSVC 2022 (C++17 or C++20, `/permissive-`), with or without `NOMINMAX` / `WIN32_LEAN_AND_MEAN`. scg's own headers and the code it generates produce no MSVC warnings at `/W4`. websocketpp still triggers a few inside the standard library when the WebSocket transport is used. Boost is not needed: the WebSocket headers configure websocketpp for standalone asio.
 
 ## Syntax:
 
@@ -116,7 +116,7 @@ Known differences:
 JSON serialization for C++ uses [nlohmann/json](https://github.com/nlohmann/json). The generated code converts fields through `scg/json.h`. The plain nlohmann conversions for `scg::type::uuid`, `scg::type::timestamp` and `SCG_TYPEDEF` types are unchanged, so your own nlohmann-based JSON that uses those types is not affected.
 
 ```cpp
-#include "pingpong.h"
+#include "pingpong/pingpong.h"
 
 pingpong::PingRequest src;
 src.ping.count = 42;
@@ -133,16 +133,19 @@ JSON serialization for golang uses `encoding/json`.
 
 ```go
 src := pingpong.PingRequest{
-	Ping: {
+	Ping: pingpong.Ping{
 		Count: 42,
-	}
+	},
 }
 
-bs := src.ToJSON()
+bs, err := src.ToJSON()
+if err != nil {
+	panic(err)
+}
 
 dst := pingpong.PingRequest{}
 
-err := dst.FromJSON(bs)
+err = dst.FromJSON(bs)
 if err != nil {
 	panic(err)
 }
@@ -153,24 +156,26 @@ if err != nil {
 Binary serialization encodes the data in a portable payload using a single allocation for the destination buffer.
 
 ```cpp
-#include "pingpong.h"
+#include "pingpong/pingpong.h"
 
 pingpong::PingRequest src;
 src.ping.count = 42;
 
-auto bs = req.toBytes();
+auto bs = src.toBytes();
 
 pingpong::PingRequest dst;
 
 auto err = dst.fromBytes(bs);
-assert(!err && "deserialization failed");
+if (err) {
+	std::cerr << "Deserialization failed: " << err.message() << std::endl;
+}
 ```
 
 ```go
 src := pingpong.PingRequest{
-	Ping: {
+	Ping: pingpong.Ping{
 		Count: 42,
-	}
+	},
 }
 
 bs := src.ToBytes()
@@ -226,31 +231,51 @@ Transports should return (or wrap) `rpc.ErrConnectionClosed` when the peer close
 Both client and server code is generated for golang. The server uses a transport-based configuration:
 
 ```go
+package main
+
 import (
+	"context"
+	"log"
+
 	"github.com/kbirk/scg/pkg/rpc"
 	"github.com/kbirk/scg/pkg/rpc/websocket"
 	"github.com/yourname/repo/pingpong"
 )
 
-// Create server with WebSocket transport
-server := rpc.NewServer(rpc.ServerConfig{
-	Transport: websocket.NewServerTransport(
-	websocket.ServerTransportConfig{
-	Port: 8080,
-	// Optional: for TLS
-	// CertFile: "server.crt",
-	// KeyFile: "server.key",
-	}),
-	ErrHandler: func(err error) {
-	log.Printf("Server error: %v", err)
-	},
-})
+// Implement the service interface
+type pingpongServer struct{}
 
-// Register your service implementation
-pingpong.RegisterPingPongServer(server, &pingpongServer{})
+func (s *pingpongServer) Ping(ctx context.Context, req *pingpong.PingRequest) (*pingpong.PongResponse, error) {
+	return &pingpong.PongResponse{
+		Pong: pingpong.Pong{
+			Count: req.Ping.Count + 1,
+		},
+	}, nil
+}
 
-// Start the server
-server.ListenAndServe()
+func main() {
+	// Create server with WebSocket transport
+	server := rpc.NewServer(rpc.ServerConfig{
+		Transport: websocket.NewServerTransport(
+			websocket.ServerTransportConfig{
+				Port: 8080,
+				// Optional: for TLS
+				// CertFile: "server.crt",
+				// KeyFile: "server.key",
+			}),
+		ErrHandler: func(err error) {
+			log.Printf("Server error: %v", err)
+		},
+	})
+
+	// Register your service implementation
+	pingpong.RegisterPingPongServer(server, &pingpongServer{})
+
+	// Start the server
+	if err := server.ListenAndServe(); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
 
 ### C++ Server
@@ -261,21 +286,22 @@ C++ server code is available for WebSocket and TCP transports:
 #include "scg/server.h"
 #include "scg/tcp/transport_server.h"
 #include "pingpong/pingpong.h"
-#include <thread>
+
 #include <chrono>
+#include <cstdio>
+#include <memory>
+#include <thread>
 
 // Implement the service interface
 class PingPongServerImpl : public pingpong::PingPongServer {
 public:
 	std::pair<pingpong::PongResponse, scg::error::Error> ping(
-	const scg::context::Context& ctx,
-	const pingpong::PingRequest& req) override {
-
-	pingpong::PongResponse response;
-	response.pong.count = req.ping.count + 1;
-	response.pong.payload = req.ping.payload;
-
-	return std::make_pair(response, nullptr);
+		const scg::context::Context& ctx,
+		const pingpong::PingRequest& req) override
+	{
+		pingpong::PongResponse response;
+		response.pong.count = req.ping.count + 1;
+		return std::make_pair(response, nullptr);
 	}
 };
 
@@ -288,7 +314,7 @@ int main() {
 	scg::rpc::ServerConfig config;
 	config.transport = std::make_shared<scg::tcp::ServerTransportTCP>(transportConfig);
 	config.errorHandler = [](const scg::error::Error& err) {
-	printf("Server error: %s\n", err.message().c_str());
+		printf("Server error: %s\n", err.message().c_str());
 	};
 
 	// Create server
@@ -299,14 +325,16 @@ int main() {
 	pingpong::registerPingPongServer(server.get(), impl);
 
 	// Start server (starts background threads)
-	server->start();
+	auto err = server->start();
+	if (err) {
+		printf("Unable to start: %s\n", err.message().c_str());
+		return 1;
+	}
 
 	// Keep main thread alive
 	while (true) {
-	std::this_thread::sleep_for(std::chrono::seconds(1));
+		std::this_thread::sleep_for(std::chrono::seconds(1));
 	}
-
-	return 0;
 }
 ```
 
@@ -323,16 +351,15 @@ transportConfig.keyFile = "server.key";
 config.transport = std::make_shared<scg::tcp::ServerTransportTCPTLS>(transportConfig);
 ```
 
-For WebSocket connections, use `scg::ws::ServerTransportWS` or `scg::ws::ServerTransportWSTLS`:
+For WebSocket connections, use `scg::ws::ServerTransportWS`, or `scg::ws::ServerTransportWSTLS` from `scg/ws/transport_server_tls.h` with a `scg::ws::ServerTransportTLSConfig`:
 
 ```cpp
 #include "scg/ws/transport_server.h"
 
-scg::tcp::ServerTransportConfig transportConfig;
+scg::ws::ServerTransportConfig transportConfig;
 transportConfig.port = 8080;
-transportConfig.logging = logging;
 
-config.transport = std::make_shared<scg::tcp::ServerTransportNoTLS>(transportConfig);
+config.transport = std::make_shared<scg::ws::ServerTransportWS>(transportConfig);
 ```
 
 ### Go Client
@@ -342,6 +369,9 @@ The client also uses transport-based configuration:
 ```go
 import (
 	"context"
+	"fmt"
+	"log"
+
 	"github.com/kbirk/scg/pkg/rpc"
 	"github.com/kbirk/scg/pkg/rpc/websocket"
 	"github.com/yourname/repo/pingpong"
@@ -350,14 +380,14 @@ import (
 // Create client with WebSocket transport
 client := rpc.NewClient(rpc.ClientConfig{
 	Transport: websocket.NewClientTransport(
-	websocket.ClientTransportConfig{
-	Host: "localhost",
-	Port: 8080,
-	// Optional: for TLS
-	// TLSConfig: &tls.Config{...},
-	}),
+		websocket.ClientTransportConfig{
+			Host: "localhost",
+			Port: 8080,
+			// Optional: for TLS
+			// TLSConfig: &tls.Config{...},
+		}),
 	ErrHandler: func(err error) {
-	log.Printf("Client error: %v", err)
+		log.Printf("Client error: %v", err)
 	},
 })
 
@@ -365,7 +395,7 @@ c := pingpong.NewPingPongClient(client)
 
 resp, err := c.Ping(context.Background(), &pingpong.PingRequest{
 	Ping: pingpong.Ping{
-	Count: 0,
+		Count: 0,
 	},
 })
 if err != nil {
@@ -374,25 +404,15 @@ if err != nil {
 fmt.Println(resp.Pong.Count)
 ```
 
-**Note:** A single `rpc.Client` can be used with multiple services. Service routing is handled automatically by the generated client code:
+**Note:** A single `rpc.Client` can be used with multiple services, which then share its connection. Service routing is handled automatically by the generated client code:
 
 ```go
-// Single client for multiple services
-client := rpc.NewClient(rpc.ClientConfig{
-	Transport: websocket.NewClientTransport(
-	websocket.ClientTransportConfig{
-	Host: "localhost",
-	Port: 8080,
-	}),
-})
-
-// Create clients for different services using the same transport
-serviceAClient := servicea.NewServiceAClient(client)
-serviceBClient := serviceb.NewServiceBClient(client)
+pingPongClient := pingpong.NewPingPongClient(client)
+chatClient := pingpong.NewChatClient(client)
 
 // Each service client automatically routes to the correct service
-respA, _ := serviceAClient.MethodA(ctx, &servicea.RequestA{})
-respB, _ := serviceBClient.MethodB(ctx, &serviceb.RequestB{})
+resp, err := pingPongClient.Ping(ctx, &pingpong.PingRequest{})
+stream, err := chatClient.Connect(ctx)
 ```
 
 ### Middleware
@@ -401,8 +421,7 @@ Both client and server support middleware for cross-cutting concerns:
 
 ```go
 // Server middleware
-server.Middleware(func(ctx context.Context, next rpc.Handler) rpc.Handler {
-	return func(ctx context.Context, req interface{}) (interface{}, error) {
+server.Middleware(func(ctx context.Context, req rpc.Message, next rpc.Handler) (rpc.Message, error) {
 	// Pre-processing
 	log.Printf("Handling request...")
 
@@ -412,12 +431,10 @@ server.Middleware(func(ctx context.Context, next rpc.Handler) rpc.Handler {
 	log.Printf("Request complete")
 
 	return resp, err
-	}
 })
 
 // Client middleware
-client.Middleware(func(ctx context.Context, next rpc.Handler) rpc.Handler {
-	return func(ctx context.Context, req interface{}) (interface{}, error) {
+client.Middleware(func(ctx context.Context, req rpc.Message, next rpc.Handler) (rpc.Message, error) {
 	// Pre-processing
 	log.Printf("Sending request...")
 
@@ -427,8 +444,18 @@ client.Middleware(func(ctx context.Context, next rpc.Handler) rpc.Handler {
 	log.Printf("Received response")
 
 	return resp, err
-	}
 })
+```
+
+The C++ equivalents are `Server::addMiddleware` and `Client::middleware`:
+
+```cpp
+server->addMiddleware([](scg::context::Context& ctx, const scg::type::Message& req, scg::middleware::Handler next) {
+	printf("Handling request...\n");
+	auto result = next(ctx, req);
+	printf("Request complete\n");
+	return result;
+});
 ```
 
 ### C++ Client
@@ -436,22 +463,29 @@ client.Middleware(func(ctx context.Context, next rpc.Handler) rpc.Handler {
 C++ client example using WebSocket transport:
 
 ```cpp
-#include <scg/ws/transport_client.h>
+#include "scg/client.h"
+#include "scg/ws/transport_client.h"
+#include "pingpong/pingpong.h"
 
-#include "pingpong.h"
+#include <iostream>
+#include <memory>
 
-scg::ws::ClientTransportConfigNoTLS config;
-config.host = "localhost";
-config.port = 8080;
+scg::ws::ClientTransportConfig transportConfig;
+transportConfig.host = "localhost";
+transportConfig.port = 8080;
 
-auto client = std::make_shared<scg::ws::ClientTransportNoTLS>(config);
+scg::rpc::ClientConfig config;
+config.transport = std::make_shared<scg::ws::ClientTransportWS>(transportConfig);
+
+auto client = std::make_shared<scg::rpc::Client>(config);
 
 pingpong::PingPongClient pingPongClient(client);
 
 pingpong::PingRequest req;
 req.ping.count = 0;
 
-auto [res, err] = pingPongClient.ping(scg::context::background(), req);
+scg::context::Context ctx;
+auto [res, err] = pingPongClient.ping(ctx, req);
 if (err) {
 	std::cerr << "Request failed: " << err.message() << std::endl;
 } else {
@@ -459,31 +493,20 @@ if (err) {
 }
 ```
 
-For TLS connections:
+For TLS connections, only the transport differs:
 
 ```cpp
-#include <scg/ws/transport_tls.h>
+#include "scg/ws/transport_client_tls.h"
 
-#include "pingpong.h"
+scg::ws::ClientTransportTLSConfig transportConfig;
+transportConfig.host = "localhost";
+transportConfig.port = 443;
 
-scg::ws::ClientTransportConfigTLS config;
-config.host = "localhost";
-config.port = 443;
-
-auto client = std::make_shared<scg::ws::ClientTransportTLS>(config);
-
-pingpong::PingPongClient pingPongClient(client);
-
-pingpong::PingRequest req;
-req.ping.count = 0;
-
-auto [res, err] = pingPongClient.ping(scg::context::background(), req);
-if (err) {
-	std::cerr << "Request failed: " << err.message() << std::endl;
-} else {
-	std::cout << res.pong.count << std::endl;
-}
+scg::rpc::ClientConfig config;
+config.transport = std::make_shared<scg::ws::ClientTransportWSTLS>(transportConfig);
 ```
+
+The TCP transports are `scg::tcp::ClientTransportTCP` (`scg/tcp/transport_client.h`) and `scg::tcp::ClientTransportTCPTLS` (`scg/tcp/transport_client_tls.h`).
 
 ### Client Interfaces and Fakes
 
@@ -502,13 +525,16 @@ with no error when a hook is unset:
 // Production code depends on the interface, not the concrete client:
 void runCheckpoint(pingpong::PingPongApi& api) {
 	pingpong::PingRequest req;
-	auto [res, err] = api.ping(scg::context::background(), req);
+	scg::context::Context ctx;
+	auto [res, err] = api.ping(ctx, req);
 	// ...
 }
+```
 
+```cpp
 // Wire the real client in production:
-pingpong::PingPongClient client(transport);
-runCheckpoint(client);
+pingpong::PingPongClient pingPongClient(client);
+runCheckpoint(pingPongClient);
 
 // Substitute a scripted fake in tests:
 pingpong::PingPongFake fake;
@@ -559,20 +585,34 @@ message ChatMessage {
 chat := pingpong.NewChatClient(client)
 
 stream, err := chat.Connect(context.Background()) // opens the stream; no message sent yet
-_ = stream.Send(&pingpong.ChatMessage{Text: "hello"})
-msg, err := stream.Recv()                          // blocks; err == io.EOF on clean close
-_ = stream.CloseSend()                             // half-close: done sending, still receiving
+if err != nil {
+	panic(err)
+}
+err = stream.Send(&pingpong.ChatMessage{Text: "hello"})
+msg, err := stream.Recv() // blocks; err == io.EOF on clean close
+if err == nil {
+	fmt.Println(msg.Text)
+}
+err = stream.CloseSend() // half-close: done sending, still receiving
 ```
 
 **Go — server:**
 
 ```go
+type chatServer struct{}
+
 func (s *chatServer) Connect(stream *pingpong.Chat_ConnectStreamServer) error {
 	for {
-		msg, err := stream.Recv()        // io.EOF when the client half-closes
-		if err == io.EOF { return nil }
-		if err != nil { return err }
-		_ = stream.Send(&pingpong.ChatMessage{Text: "echo:" + msg.Text})
+		msg, err := stream.Recv() // io.EOF when the client half-closes
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&pingpong.ChatMessage{Text: "echo:" + msg.Text}); err != nil {
+			return err
+		}
 	}
 }
 ```
@@ -582,7 +622,10 @@ func (s *chatServer) Connect(stream *pingpong.Chat_ConnectStreamServer) error {
 ```cpp
 pingpong::ChatClient chat(client);
 
-auto [stream, err] = chat.connect(scg::context::background());
+auto [stream, err] = chat.connect(scg::context::Context());
+if (err) {
+	return;
+}
 err = stream->send(ev);                  // non-blocking
 
 // Per-frame, drain without blocking (recommended for a single-threaded game loop):
@@ -599,8 +642,7 @@ err = stream->closeSend();
 
 The C++ client receives on the transport's existing background I/O thread and
 delivers into a bounded per-stream queue; `tryRecv()`/`send()` never block, so
-all stream handling stays on the caller's thread. See `streaming.md` for the
-full threading-model rationale and wire protocol.
+all stream handling stays on the caller's thread.
 
 ## SCG C++ Serialization Macros
 
@@ -617,26 +659,26 @@ There are four macros:
 // Declare public fields as serializable, note the macro is called _outside_ the struct.
 struct MyStruct {
 	uint32_t a = 0;
-	float64_t b = 0;
+	double b = 0;
 	std::vector<std::string> c;
 };
 SCG_SERIALIZABLE_PUBLIC(MyStruct, a, b, c);
 
-// Declare declare private fields as serializable, note the macro is called _inside_ the class.
+// Declare private fields as serializable, note the macro is called _inside_ the class.
 class MyClass {
 public:
 	MyClass() = default;
-	MyClass(uint32_t a, float64_t b) : a_(a), b_(b)
+	MyClass(uint32_t a, double b) : a_(a), b_(b)
 	{
 	}
 	SCG_SERIALIZABLE_PRIVATE(MyClass, a_, b_);
 private:
 	uint32_t a_ = 0;
-	uint64_t b_ = 0;
+	double b_ = 0;
 };
 
 // Declare the base class to derive serialization logic from, note the macro is called _outside_ the struct.
-struct DerivedStruct : MyStruct{
+struct DerivedStruct : MyStruct {
 	bool d = false;
 };
 SCG_SERIALIZABLE_DERIVED_PUBLIC(DerivedStruct, MyStruct, d);
@@ -645,7 +687,7 @@ SCG_SERIALIZABLE_DERIVED_PUBLIC(DerivedStruct, MyStruct, d);
 class MyDerivedClass : public MyClass {
 public:
 	MyDerivedClass() = default;
-	MyDerivedClass(uint32_t a, float64_t b, bool c) : MyClass(a, b), c_(c)
+	MyDerivedClass(uint32_t a, double b, bool c) : MyClass(a, b), c_(c)
 	{
 	}
 	SCG_SERIALIZABLE_DERIVED_PRIVATE(MyDerivedClass, MyClass, c_);
@@ -688,6 +730,16 @@ inline scg::error::Error deserialize(glm::vec2& value, ReaderType& reader)
 -   Generated Go `uuid` typedefs now encode in JSON as canonical strings, like `uuid.UUID` itself (they were arrays of 16 numbers) and can be used as map keys. The old array form is still accepted when parsing, but Go code generated by earlier versions cannot parse the new string form.
 -   The binary encoding of messages is otherwise unchanged, including data persisted with the C++ `Writer`/`Reader`.
 
+### Schema check
+
+The binary encoding carries neither field numbers nor types, so both sides of a call must be generated from the same definitions of its messages. Generated code verifies this: a client sends a fingerprint of the method's messages, and a server with a different one rejects the call or stream before it decodes anything or runs the handler.
+
+-   Go clients get an error that matches `rpc.ErrSchemaMismatch`; the text, in Go and C++, starts with `schema mismatch` and names the method.
+-   The fingerprint covers the names, types and order of all fields, including those of nested messages, the values of enums, and which sides stream. It does not cover the names of messages, enums and typedefs, constants, comments, or the order of definitions in a file.
+-   **Any other change to a message has to reach both sides together**, including changes that used to go unnoticed, such as adding a field at the end or renaming one. If you need to run different versions side by side and know that they read each other correctly, set `ServerConfig.AllowSchemaMismatch` (Go) or `ServerConfig::allowSchemaMismatch` (C++) on the server.
+-   The check does not change the wire format. A peer from before it was added neither sends nor verifies the fingerprint, and calls with it work as they did.
+-   A unary call carries the fingerprint (about 20 bytes, as reserved metadata) until the server has answered the method successfully once on that connection. A stream carries it when it is opened.
+
 ### Schema rules
 
 The generator rejects, with an error that gives the file and line:
@@ -700,19 +752,39 @@ Generated output is deterministic. `./run-codegen-checks.sh` verifies this, comp
 
 ### Decoding limits
 
-Generated decoders reject a container whose declared length cannot fit in the remaining bytes, and cap preallocation, so a small frame cannot force a large allocation. The per-frame receive cap (`MaxRecvMessageSize`, default 32 MiB) still bounds total input. Messages that decode to many small elements can still expand by roughly the in-memory size of each element relative to its wire size. Lower the receive cap if that matters for your deployment.
+Generated decoders reject a container whose declared length cannot fit in the remaining bytes, and cap preallocation, so a small frame cannot force a large allocation. On the TCP transports, the buffer for a frame over 64 KiB grows as its data arrives, so a length header alone does not cause a large allocation either. The per-frame receive cap (`MaxRecvMessageSize`, default 32 MiB) still bounds total input. Messages that decode to many small elements can still expand by roughly the in-memory size of each element relative to its wire size. Lower the receive cap if that matters for your deployment.
+
+### Deadlines and cancellation
+
+A handler can tell when its caller has stopped waiting, across Go and C++ in both directions:
+
+-   **The deadline of a unary call is sent with it**, as the time left, so the peers' clocks need not agree. Go also sends the deadline of a stream; in C++ a deadline given when opening a stream only limits connecting.
+-   **Cancelling the context of a Go call** tells the server right away. C++ calls end by their deadline or when the client disconnects.
+-   **In a Go handler**, `ctx` has the caller's deadline and is done when the caller cancels, runs out of time or disconnects. It also ends when the handler returns, as in `net/http`: work that a handler leaves running needs a context of its own, for example from `context.WithoutCancel`.
+-   **In a C++ handler**, `ctx.hasDeadline()` and `ctx.getDeadline()` give the caller's deadline, and `ctx.isCancelled()` reports whether the caller has gone. Nothing interrupts the handler, so one that does lengthy work should poll it.
+-   A request whose caller has gone while it was queued is not run.
+-   A server from before this was added ignores the deadline and the cancellation, so its handlers run to completion.
+
+Metadata keys starting with `scg-` are reserved for this and for the [schema check](#schema-check).
 
 ### Go runtime
 
 -   **TCP:** each frame is sent with a single write, and `TCP_NODELAY` is always left enabled (Go's default). The `NoDelay` config field is kept for compatibility; setting it to `false` no longer turns Nagle's algorithm on.
 -   **The server always replies.** A request for an unknown service, a request arriving during shutdown, or a response the server cannot send (for example, one over `MaxSendMessageSize`) produces an error response instead of leaving the caller waiting.
+-   **Panics are contained.** A panic in a handler or middleware, including the one caused by returning a nil response with a nil error, fails only that call or stream. The caller gets "internal server error"; the panic value and stack go to `ErrHandler` and `Logger`, or to stderr if neither is set. As usual in Go, a panic in a goroutine the handler itself started still ends the process.
+-   **Bursts of new connections wait to be accepted** instead of being closed when they arrive faster than the server accepts them.
 -   **`Server.Shutdown(ctx)`** stops accepting connections, rejects new requests and streams with `rpc.ErrServerShuttingDown`, waits for in-flight unary calls to finish, then closes every connection (cancelling open streams) and waits for their handlers to exit. If `ctx` expires first, it force-closes the remaining connections (without waiting on stuck peers) and returns `ctx.Err()`. Transports can support this by implementing the optional `rpc.ForceCloser` interface. A server cannot be restarted after `Shutdown`.
 -   **A failed write closes the connection.** If a send fails partway (for example on a `WriteTimeout`), the connection is torn down rather than reused with a truncated frame, and in-flight calls on it fail.
--   **Sentinel errors:** `rpc.ErrConnectionClosed`, `rpc.ErrTransportClosed`, `rpc.ErrServerShuttingDown`, `rpc.ErrServerBusy` and `rpc.ErrMessageTooLarge`, checked with `errors.Is` or `rpc.IsConnectionClosed(err)`. `Client.Close()` does not invoke `ErrHandler`.
+-   **Sentinel errors:** `rpc.ErrConnectionClosed`, `rpc.ErrTransportClosed`, `rpc.ErrServerShuttingDown`, `rpc.ErrServerBusy`, `rpc.ErrSchemaMismatch` and `rpc.ErrMessageTooLarge`, checked with `errors.Is` or `rpc.IsConnectionClosed(err)`. `Client.Close()` does not invoke `ErrHandler`.
+    -   `ErrServerBusy`, `ErrServerShuttingDown` and `ErrSchemaMismatch` match only when the server itself turned the request away, so its handler did not run. An error returned by a handler never matches them, whatever its text. This works with Go and C++ servers; a server older than these error codes sends the text alone.
+    -   A call or stream in flight when the connection closes fails with `ErrConnectionClosed`. If the connection failed instead, the error wraps the cause.
 -   **The client never holds its lock across network I/O.** Concurrent calls share a single dial, and each caller's context deadline bounds how long it waits. A connection dropped mid-call fails that call promptly.
--   **Unary handler contexts** are cancelled when the client's connection drops.
+-   **A stream's context governs the whole stream.** When the context passed to open a stream is cancelled or reaches its deadline, the stream ends on both sides, whether or not the client is in `Recv`.
+-   **A message over the client's send limit** fails only that call, stream open or send, with `rpc.ErrMessageTooLarge`. The connection stays open.
 -   **Optional configuration:**
     -   `ServerConfig.MaxConcurrentRequests`: running unary requests per connection (0 = unlimited). Requests beyond the limit wait in a first-in-first-out queue of the same size. If that queue is also full, the caller immediately gets `rpc.ErrServerBusy`. The connection keeps reading throughout, so keepalives and streams are unaffected.
+    -   `ServerConfig.MaxConcurrentStreams`: streams per connection (0 = unlimited). A stream counts until its handler returns, even if the client has already cancelled it. A stream over the limit is rejected with an error.
+    -   `StreamRecvBufferSize` and `StreamRecvBufferBytes`, on client and server: how much a stream may receive ahead of its reader, in messages (default 1024) and in bytes (default 64 MiB). A stream whose reader falls further behind is ended with an error, so it cannot use up memory or hold up other streams.
     -   `WriteTimeout` on the TCP, TLS and WebSocket transports. 0 means no timeout.
     -   `HandshakeTimeout` on the TLS transports. The default is 10 s, applied to server and client handshakes.
 -   **WebSocket:** `Listen` returns bind and certificate errors directly. The client handshake times out after `websocket.DefaultHandshakeTimeout` (45 s), and the server applies a 30 s read-header timeout.
@@ -725,8 +797,12 @@ Generated decoders reject a container whose declared length cannot fit in the re
 -   **Timeouts and limits:**
     -   `connectTimeout`: client transports bound connect (including the TLS handshake) by the call's deadline, or by this value (default 10 s).
     -   `handshakeTimeout`: TLS servers drop connections that don't complete the handshake within this time (default 10 s).
-    -   `maxWriteQueueBytes`: each connection's outbound queue is capped (default 64 MiB; 0 disables the cap).
+    -   `maxWriteQueueBytes`: each connection's outbound queue is capped (default 64 MiB; 0 disables the cap). A TCP or TLS connection whose peer reads too slowly to stay under the cap is reset.
+    -   `streamRecvBufferSize` and `streamRecvBufferBytes`, on client and server: the limits described for Go, with the same defaults.
+    -   `ServerConfig::maxConcurrentStreams`: streams per connection (default 0, unlimited), counted as described for Go. Each running stream handler occupies a thread.
+-   **Server threads:** unary handlers run on `ServerConfig::workerThreads` threads (default: one per hardware thread). The TCP and TLS transports read and write on `ioThreads` threads (default: half the hardware threads, at most 4), each serving some of the connections. Handlers for one connection can run at the same time and in any order.
 -   **Server shutdown** closes accepted connections and waits for in-flight unary and stream handlers. The server always replies, as described for Go. Exceptions thrown by stream handlers or middleware close the stream with an error instead of terminating the process.
+-   **Stream handles outlive their handler safely.** Once a stream handler returns, `send()` on a handle it kept fails, and `recv()` returns any messages already buffered and then `Closed`. The Go server behaves the same way, with `rpc.ErrStreamClosed`.
 -   **Client:** errors carry their real cause (for example "Connection closed" or "keepalive timeout") instead of "Unknown error". `disconnect()` followed by a new call reconnects. Dropping the last handle to a live `ClientStream` cancels it on the server.
 -   **Serialization:**
     -   UUIDs of any version are accepted.
@@ -760,7 +836,7 @@ Download and vendor the third party header files:
 cd ./third_party && ./install-deps.sh &&  cd ..
 ```
 
-Run the tests:
+Run the tests (the first command also compiles the examples in this file):
 
 ```sh
 ./run-codegen-checks.sh

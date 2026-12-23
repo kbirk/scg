@@ -312,6 +312,9 @@ func (s *testerA_Stub) HandleWrapper(ctx context.Context, middleware []rpc.Middl
 
 	switch methodID {
 	case testerAServer_TestID:
+		if err := rpc.CheckSchema(ctx, "TesterA.Test", 0xa28b7cdfde7a5784); err != nil {
+			return rpc.RespondWithError(requestID, err)
+		}
 		return s.handleTest(ctx, middleware, requestID, reader)
 	default:
 		return rpc.RespondWithError(requestID, fmt.Errorf("unrecognized methodID %d", methodID))
@@ -375,6 +378,9 @@ func (s *testerB_Stub) HandleWrapper(ctx context.Context, middleware []rpc.Middl
 
 	switch methodID {
 	case testerBServer_TestID:
+		if err := rpc.CheckSchema(ctx, "TesterB.Test", 0x11175c96d41796f8); err != nil {
+			return rpc.RespondWithError(requestID, err)
+		}
 		return s.handleTest(ctx, middleware, requestID, reader)
 	default:
 		return rpc.RespondWithError(requestID, fmt.Errorf("unrecognized methodID %d", methodID))
@@ -411,7 +417,7 @@ func NewTesterAClient(client *rpc.Client) *TesterAClient {
 func (c *TesterAClient) Test(ctx context.Context, req *TestRequestA) (*TestResponseA, error) {
 
 	handler := func(ctx context.Context, req rpc.Message) (rpc.Message, error) {
-		reader, err := c.client.Call(ctx, testerAServerID, testerAServer_TestID, req)
+		reader, err := c.client.CallWithSchema(ctx, testerAServerID, testerAServer_TestID, 0xa28b7cdfde7a5784, req)
 		if err != nil {
 			return nil, err
 		}
@@ -459,7 +465,7 @@ func NewTesterBClient(client *rpc.Client) *TesterBClient {
 func (c *TesterBClient) Test(ctx context.Context, req *TestRequestB) (*TestResponseB, error) {
 
 	handler := func(ctx context.Context, req rpc.Message) (rpc.Message, error) {
-		reader, err := c.client.Call(ctx, testerBServerID, testerBServer_TestID, req)
+		reader, err := c.client.CallWithSchema(ctx, testerBServerID, testerBServer_TestID, 0x11175c96d41796f8, req)
 		if err != nil {
 			return nil, err
 		}

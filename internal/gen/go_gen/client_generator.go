@@ -15,6 +15,7 @@ type ClientMethodArgs struct {
 	MethodID                 uint64
 	MethodRequestStructName  string
 	MethodResponseStructName string
+	Schema                   string
 }
 
 type ClientStreamMethodArgs struct {
@@ -24,6 +25,7 @@ type ClientStreamMethodArgs struct {
 	StreamTypeName       string
 	ReqStructName        string // request (argument) message
 	RespStructName       string // response (return) message
+	Schema               string
 }
 
 type ClientArgs struct {
@@ -60,7 +62,7 @@ func New{{.ClientNamePascalCase}}Client(client *rpc.Client) *{{.ClientNamePascal
 func (c *{{$.ClientNamePascalCase}}Client) {{.MethodNamePascalCase}}(ctx context.Context, req *{{.MethodRequestStructName}}) (*{{.MethodResponseStructName}}, error) {
 
 	handler := func (ctx context.Context, req rpc.Message) (rpc.Message, error) {
-		reader, err := c.client.Call(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}}, req)
+		reader, err := c.client.CallWithSchema(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}}, {{.Schema}}, req)
 		if err != nil {
 			return nil, err
 		}
@@ -154,7 +156,7 @@ func (s *{{.StreamTypeName}}) Context() context.Context {
 }
 {{if eq .Kind "server"}}
 func (c *{{$.ClientNamePascalCase}}Client) {{.MethodNamePascalCase}}(ctx context.Context, req *{{.ReqStructName}}) (*{{.StreamTypeName}}, error) {
-	stream, err := c.client.OpenStream(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}})
+	stream, err := c.client.OpenStreamWithSchema(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}}, {{.Schema}})
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +170,7 @@ func (c *{{$.ClientNamePascalCase}}Client) {{.MethodNamePascalCase}}(ctx context
 }
 {{else}}
 func (c *{{$.ClientNamePascalCase}}Client) {{.MethodNamePascalCase}}(ctx context.Context) (*{{.StreamTypeName}}, error) {
-	stream, err := c.client.OpenStream(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}})
+	stream, err := c.client.OpenStreamWithSchema(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}}, {{.Schema}})
 	if err != nil {
 		return nil, err
 	}
@@ -217,6 +219,7 @@ func generateClientGoCode(pkg *parse.Package, svc *parse.ServiceDefinition) (str
 				StreamTypeName:       streamClientTypeName(svc.Name, name),
 				ReqStructName:        methodArgType,
 				RespStructName:       methodRetType,
+				Schema:               schemaLiteral(method),
 			})
 			continue
 		}
@@ -228,6 +231,7 @@ func generateClientGoCode(pkg *parse.Package, svc *parse.ServiceDefinition) (str
 			MethodID:                 methodID,
 			MethodRequestStructName:  methodArgType,
 			MethodResponseStructName: methodRetType,
+			Schema:                   schemaLiteral(method),
 		})
 	}
 

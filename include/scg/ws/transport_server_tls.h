@@ -1,12 +1,11 @@
 #pragma once
 
-#ifndef ASIO_STANDALONE
-#define ASIO_STANDALONE
-#endif
+#include "scg/ws/config.h"
 #include <websocketpp/config/asio.hpp>
 #include <websocketpp/server.hpp>
 
 #include "scg/ws/detail.h"
+#include "scg/ws/tls_config.h"
 #include "scg/transport.h"
 #include "scg/error.h"
 #include "scg/logger.h"
@@ -25,7 +24,7 @@ struct ServerTransportTLSConfig {
 	size_t maxWriteQueueBytes = DEFAULT_MAX_WRITE_QUEUE_BYTES; // 0 disables the cap
 };
 
-typedef websocketpp::server<websocketpp::config::asio_tls> server_tls;
+typedef websocketpp::server<detail::TlsConfig<websocketpp::config::asio_tls>> server_tls;
 
 // ConnectionWSServerTLS is the server-side secure WebSocket connection.
 using ConnectionWSServerTLS = detail::WSConnection<server_tls>;

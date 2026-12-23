@@ -4,35 +4,15 @@
 #include "scg/tcp/transport_client.h"
 #include "scg/tcp/transport_client_tls.h"
 
-#include <csignal>
-#include <iostream>
-#include <execinfo.h>
-#include <cxxabi.h>
-#include <unistd.h>
+#include <fstream>
+#include <future>
+#include <map>
+#include <set>
+#include <sstream>
+#include "crash_handler.h"
+#include "fake_transport.h"
 #include "raw_socket.h"
-
 #include "test_certs.h"
-
-void signalHandler(int sig) {
-	const int max_frames = 128;
-	void* buffer[max_frames];
-
-	std::cerr << "\n=== SIGNAL " << sig << " CAUGHT ===" << std::endl;
-
-	int nptrs = backtrace(buffer, max_frames);
-	std::cerr << "Backtrace (" << nptrs << " frames):" << std::endl;
-
-	char** symbols = backtrace_symbols(buffer, nptrs);
-	if (symbols) {
-		for (int i = 0; i < nptrs; i++) {
-			std::cerr << symbols[i] << std::endl;
-		}
-		free(symbols);
-	}
-
-	std::cerr << "=== END BACKTRACE ===" << std::endl;
-	_exit(1);
-}
 
 // ============================================================================
 // TCP Transport Factory
@@ -129,8 +109,7 @@ TransportFactory createTCPTLSTransportFactory() {
 // ============================================================================
 
 void test_tcp_suite() {
-	signal(SIGSEGV, signalHandler);
-	signal(SIGABRT, signalHandler);
+	installCrashHandler();
 
 	TestSuiteConfig config;
 	config.factory = createTCPTransportFactory();
@@ -140,8 +119,7 @@ void test_tcp_suite() {
 }
 
 void test_tcp_tls_suite() {
-	signal(SIGSEGV, signalHandler);
-	signal(SIGABRT, signalHandler);
+	installCrashHandler();
 
 	TestSuiteConfig config;
 	config.factory = createTCPTLSTransportFactory();
@@ -389,7 +367,7 @@ void test_tcp_write_queue_bound() {
 	}
 	printf("threads: baseline=%d final=%d\n", baseline, final);
 	TEST_CHECK(final <= baseline); // the handler thread exited
-	TEST_CHECK(raw.waitClosed(3000));
+	TEST_CHECK(raw.waitClosed(500)); // at once: what the system still had to send is dropped
 	TEST_CHECK(pingOverTcp(port));
 	server->shutdown();
 }
@@ -451,6 +429,541 @@ void test_tcp_loop_state_contract() {
 	}
 }
 
+namespace {
+
+// checkIoThreads runs a server transport without a server: it answers each message
+// with the thread it arrived on, so the test can see how connections are spread.
+void checkIoThreads(int port, size_t ioThreads, size_t expectedThreads,
+	std::function<std::shared_ptr<scg::rpc::ServerTransport>(size_t)> newServer,
+	std::function<std::shared_ptr<scg::rpc::ClientTransport>()> newClient) {
+	struct Peer {
+		std::shared_ptr<scg::rpc::Connection> conn;
+		std::mutex mu;
+		std::vector<std::string> replies;
+		std::atomic<bool> closed{false};
+	};
+	std::mutex mu;
+	std::vector<std::shared_ptr<scg::rpc::Connection>> accepted;
+	std::atomic<int> ended{0};
+	auto server = newServer(ioThreads);
+	server->setOnConnection([&](std::shared_ptr<scg::rpc::Connection> conn) {
+		std::weak_ptr<scg::rpc::Connection> weak = conn;
+		conn->setFailHandler([&](const scg::error::Error&) { ended++; });
+		conn->setCloseHandler([&]() { ended++; });
+		conn->setMessageHandler([weak](const std::vector<uint8_t>&) {
+			std::ostringstream id;
+			id << std::this_thread::get_id();
+			auto text = id.str();
+			if (auto c = weak.lock()) {
+				(void)c->send(std::vector<uint8_t>(text.begin(), text.end()));
+			}
+		});
+		std::lock_guard<std::mutex> lock(mu);
+		accepted.push_back(conn);
+	});
+
+	const size_t perThread = 3;
+	const int messages = 50;
+	// Twice, as a stopped transport can be started again.
+	for (int round = 0; round < 2; round++) {
+		ended = 0;
+		TEST_ASSERT(!server->startListening());
+		std::thread loop([&]() { server->runEventLoop(); });
+
+		std::vector<std::shared_ptr<scg::rpc::ClientTransport>> transports;
+		std::vector<std::unique_ptr<Peer>> peers;
+		for (size_t i = 0; i < perThread * expectedThreads; i++) {
+			auto transport = newClient();
+			auto [conn, err] = transport->connect();
+			TEST_ASSERT(!err);
+			auto peer = std::make_unique<Peer>();
+			auto p = peer.get();
+			p->conn = conn;
+			conn->setFailHandler([p](const scg::error::Error&) { p->closed = true; });
+			conn->setCloseHandler([p]() { p->closed = true; });
+			conn->setMessageHandler([p](const std::vector<uint8_t>& reply) {
+				std::lock_guard<std::mutex> lock(p->mu);
+				p->replies.emplace_back(reply.begin(), reply.end());
+			});
+			transports.push_back(transport);
+			peers.push_back(std::move(peer));
+		}
+		for (int m = 0; m < messages; m++) {
+			for (auto& p : peers) {
+				TEST_CHECK(!p->conn->send({1, 2, 3}));
+			}
+		}
+		std::map<std::string, size_t> connsOn;
+		for (auto& p : peers) {
+			TEST_CHECK(waitFor([&]() { std::lock_guard<std::mutex> lock(p->mu); return p->replies.size() == size_t(messages); }, 5000));
+			std::lock_guard<std::mutex> lock(p->mu);
+			std::set<std::string> threads(p->replies.begin(), p->replies.end());
+			TEST_CHECK(threads.size() == 1); // a connection stays on its thread
+			connsOn[*threads.begin()]++;
+		}
+		TEST_CHECK(connsOn.size() == expectedThreads);
+		TEST_MSG("port %d: %zu threads used, expected %zu", port, connsOn.size(), expectedThreads);
+		for (const auto& entry : connsOn) {
+			TEST_CHECK(entry.second == perThread);
+		}
+
+		// Stopping closes the connections of every thread and reports each of them.
+		server->stop();
+		loop.join();
+		TEST_CHECK(ended == int(peers.size()));
+		TEST_MSG("%d of %zu connections reported their end", ended.load(), peers.size());
+		for (auto& p : peers) {
+			TEST_CHECK(waitFor([&]() { return p->closed.load(); }, 3000));
+		}
+		for (auto& t : transports) {
+			t->shutdown();
+		}
+		std::lock_guard<std::mutex> lock(mu);
+		for (auto& weak : accepted) {
+			TEST_CHECK(weak.use_count() == 1); // nothing left queued holds it
+		}
+		accepted.clear();
+	}
+
+	// Stopping while clients are connecting neither hangs nor leaks a connection.
+	for (int round = 0; round < 15; round++) {
+		TEST_ASSERT(!server->startListening());
+		std::thread loop([&]() { server->runEventLoop(); });
+		std::vector<std::thread> clients;
+		for (int i = 0; i < 4; i++) {
+			clients.emplace_back([&]() {
+				for (int n = 0; n < 3; n++) {
+					auto transport = newClient();
+					auto [conn, err] = transport->connect();
+					if (!err) {
+						(void)conn->send({1});
+					}
+					transport->shutdown();
+				}
+			});
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(round % 5));
+		server->stop();
+		loop.join();
+		for (auto& c : clients) {
+			c.join();
+		}
+		std::lock_guard<std::mutex> lock(mu);
+		for (auto& conn : accepted) {
+			TEST_CHECK(conn.use_count() == 1);
+		}
+		accepted.clear();
+	}
+}
+
+} // namespace
+
+// Connections are spread evenly over the configured number of I/O threads, and
+// starting and stopping covers all of them.
+void test_tcp_io_threads() {
+	TEST_CHECK(scg::tcp::detail::ioThreadCount(0) >= 1 && scg::tcp::detail::ioThreadCount(0) <= 4);
+	TEST_CHECK(scg::tcp::detail::ioThreadCount(7) == 7);
+	for (size_t ioThreads : {size_t(1), size_t(3)}) {
+		checkIoThreads(19413, ioThreads, ioThreads,
+			[](size_t n) {
+				scg::tcp::ServerTransportConfig c;
+				c.port = 19413;
+				c.ioThreads = n;
+				return std::make_shared<scg::tcp::ServerTransportTCP>(c);
+			},
+			[]() {
+				scg::tcp::ClientTransportConfig c;
+				c.host = "127.0.0.1";
+				c.port = 19413;
+				return std::make_shared<scg::tcp::ClientTransportTCP>(c);
+			});
+	}
+	checkIoThreads(19414, 3, 3,
+		[](size_t n) {
+			scg::tcp::ServerTransportTLSConfig c;
+			c.port = 19414;
+			c.certFile = "../../server.crt";
+			c.keyFile = "../../server.key";
+			c.ioThreads = n;
+			return std::make_shared<scg::tcp::ServerTransportTCPTLS>(c);
+		},
+		[]() {
+			scg::tcp::ClientTransportTLSConfig c;
+			c.host = "127.0.0.1";
+			c.port = 19414;
+			c.verifyPeer = false;
+			c.connectTimeout = std::chrono::milliseconds(2000);
+			return std::make_shared<scg::tcp::ClientTransportTCPTLS>(c);
+		});
+}
+
+namespace {
+
+std::shared_ptr<scg::rpc::Server> startTcpChatServer(int port, std::shared_ptr<pingpong::ChatServer> chat, size_t maxConcurrentStreams = 0) {
+	scg::tcp::ServerTransportConfig tcfg;
+	tcfg.port = port;
+	scg::rpc::ServerConfig cfg;
+	cfg.transport = std::make_shared<scg::tcp::ServerTransportTCP>(tcfg);
+	cfg.errorHandler = [](const scg::error::Error&) {};
+	cfg.maxConcurrentStreams = maxConcurrentStreams;
+	auto server = std::make_shared<scg::rpc::Server>(cfg);
+	pingpong::registerChatServer(server.get(), chat);
+	TEST_CHECK(!server->start());
+	return server;
+}
+
+std::vector<uint8_t> openConnectFrame(uint64_t streamID) {
+	return framed(scg::rpc::serializeStreamOpen(scg::context::Context(), streamID, pingpong::chatServerID, pingpong::chatServer_ConnectID));
+}
+
+std::vector<uint8_t> cancelFrame(uint64_t streamID) {
+	return framed(scg::rpc::serializeStreamClose(streamID, scg::rpc::STREAM_STATUS_ERROR, "cancelled"));
+}
+
+// currentRssKiB reads the process's resident memory (-1 if unavailable).
+long currentRssKiB() {
+	std::ifstream f("/proc/self/status");
+	std::string line;
+	while (std::getline(f, line)) {
+		if (line.rfind("VmRSS:", 0) == 0) {
+			return std::strtol(line.c_str() + 6, nullptr, 10);
+		}
+	}
+	return -1;
+}
+
+} // namespace
+
+// A length header, or one followed by only the start of its body, must not make
+// the server use the memory it declares. Bodies around each step of the
+// incremental read arrive intact.
+void test_tcp_body_allocation() {
+	const int port = 19411;
+	auto server = startTcpPingServer(port);
+
+	long before = currentRssKiB();
+	if (before >= 0) {
+		std::vector<std::unique_ptr<RawSocket>> peers;
+		for (int i = 0; i < 20; i++) {
+			peers.push_back(std::make_unique<RawSocket>(port));
+			TEST_CHECK(peers.back()->write({0x02, 0x00, 0x00, 0x00})); // declares 32 MiB
+			if (i % 4 == 0) {
+				// Most send nothing more; these stall after the first read step.
+				TEST_CHECK(peers.back()->write(std::vector<uint8_t>(scg::tcp::detail::INITIAL_BODY_ALLOC)));
+			}
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		long grownMiB = (currentRssKiB() - before) / 1024;
+		TEST_CHECK(grownMiB < 100); // 640 MiB if allocated up front
+		TEST_MSG("resident memory grew by %ld MiB", grownMiB);
+	}
+	{
+		// The peer stops exactly where the first read step ends.
+		RawSocket raw(port);
+		std::vector<uint8_t> partial = {0x00, 0x10, 0x00, 0x00}; // declares 1 MiB
+		partial.resize(4 + scg::tcp::detail::INITIAL_BODY_ALLOC);
+		TEST_CHECK(raw.write(partial));
+		raw.shutdownWrite();
+		TEST_CHECK(raw.waitClosed(3000));
+	}
+
+	scg::tcp::ClientTransportConfig tcfg;
+	tcfg.host = "127.0.0.1";
+	tcfg.port = port;
+	scg::rpc::ClientConfig cfg;
+	cfg.transport = std::make_shared<scg::tcp::ClientTransportTCP>(tcfg);
+	auto client = std::make_shared<scg::rpc::Client>(cfg);
+	TEST_CHECK(connectWithRetries(client, 20));
+	pingpong::PingPongClient pp(client);
+	auto echoes = [&pp](size_t size) {
+		pingpong::PingRequest req;
+		req.ping.payload.valString.resize(size);
+		for (size_t i = 0; i < size; i++) {
+			req.ping.payload.valString[i] = char('a' + (i * 7 + i / 251) % 26);
+		}
+		auto c = deadlineIn(5000);
+		auto res = pp.ping(c, req);
+		return res.second == nullptr && res.first.pong.payload.valString == req.ping.payload.valString;
+	};
+	// The frame is somewhat larger than the string, so sweep the sizes just
+	// below each step to land frames on both sides of it.
+	const size_t step1 = scg::tcp::detail::INITIAL_BODY_ALLOC;
+	const size_t step2 = step1 * scg::tcp::detail::BODY_GROWTH;
+	int failures = 0;
+	for (size_t step : {step1, step2}) {
+		for (size_t size = step - 300; size <= step + 1; size++) {
+			failures += echoes(size) ? 0 : 1;
+		}
+	}
+	failures += echoes(3u << 20) ? 0 : 1;
+	TEST_CHECK(failures == 0);
+	TEST_MSG("%d payloads were not echoed intact", failures);
+
+	client->disconnect();
+	server->shutdown();
+}
+
+// A handle kept after its handler returned is dead: recv() delivers what was
+// already buffered and then reports the close instead of blocking forever, and
+// send() fails instead of sending frames after the terminal CLOSE.
+void test_tcp_stream_handle_after_return() {
+	const int port = 19408;
+	struct State {
+		std::mutex mu;
+		HookedChat::Stream kept;
+		std::vector<std::string> received;
+		std::string closeError;
+		std::atomic<bool> receiverDone{false};
+	};
+	auto state = std::make_shared<State>();
+	auto chat = std::make_shared<HookedChat>([state](int, HookedChat::Stream stream) -> scg::error::Error {
+		{
+			std::lock_guard<std::mutex> lock(state->mu);
+			state->kept = stream;
+		}
+		// Left running, and parked in recv(), when the handler returns.
+		std::thread([state, stream]() {
+			for (;;) {
+				auto r = stream->recv();
+				std::lock_guard<std::mutex> lock(state->mu);
+				if (r.state == scg::rpc::StreamRecvState::Closed) {
+					state->closeError = r.error ? r.error.message() : "";
+					state->receiverDone = true;
+					return;
+				}
+				state->received.push_back(r.message.text);
+			}
+		}).detach();
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		return nullptr;
+	});
+	auto server = startTcpChatServer(port, chat);
+
+	RawSocket raw(port);
+	TEST_CHECK(raw.write(openConnectFrame(1)));
+	pingpong::ChatMessage msg;
+	msg.text = "hello";
+	TEST_CHECK(raw.write(framed(scg::rpc::serializeStreamMessage(1, msg))));
+
+	TEST_CHECK(waitFor([&]() { return state->receiverDone.load(); }, 3000));
+	{
+		std::lock_guard<std::mutex> lock(state->mu);
+		TEST_CHECK(state->received == std::vector<std::string>{"hello"});
+		TEST_CHECK(state->closeError == "stream closed");
+		TEST_MSG("close error: \"%s\"", state->closeError.c_str());
+		TEST_CHECK(state->kept && state->kept->send(msg) != nullptr);
+	}
+	TEST_CHECK(shutdownWithin(server, 5000));
+}
+
+// A client may reuse the id of a stream it cancelled. When the cancelled
+// stream's handler returns it must not deregister the new stream, whose handler
+// would then never learn that the connection dropped, hanging shutdown().
+void test_tcp_stream_id_reuse() {
+	const int port = 19409;
+	auto release = std::make_shared<std::promise<void>>();
+	std::shared_future<void> released = release->get_future().share();
+	auto chat = std::make_shared<HookedChat>([released](int n, HookedChat::Stream stream) -> scg::error::Error {
+		if (n == 1) {
+			released.wait(); // slow to notice the cancellation
+			return nullptr;
+		}
+		return stream->recv().error;
+	});
+	auto server = startTcpChatServer(port, chat);
+
+	auto raw = std::make_unique<RawSocket>(port);
+	TEST_CHECK(raw->write(openConnectFrame(1)));
+	TEST_CHECK(waitFor([&]() { return chat->started == 1; }, 3000));
+	TEST_CHECK(raw->write(cancelFrame(1)));
+	TEST_CHECK(raw->write(openConnectFrame(1)));
+	TEST_CHECK(waitFor([&]() { return chat->started == 2; }, 3000));
+
+	release->set_value();
+	TEST_CHECK(waitFor([&]() { return chat->running == 1; }, 3000));
+	std::this_thread::sleep_for(std::chrono::milliseconds(100)); // let its cleanup finish
+
+	raw.reset(); // disconnect
+	TEST_CHECK(waitFor([&]() { return chat->running == 0; }, 3000));
+	TEST_CHECK(shutdownWithin(server, 5000));
+}
+
+// Cancelling a stream does not free its maxConcurrentStreams slot until the
+// handler returns, so a client that opens and cancels in a loop cannot make the
+// server run more handler threads than the cap allows.
+void test_tcp_stream_cap_counts_handlers() {
+	const int port = 19410;
+	const int limit = 2;
+	auto release = std::make_shared<std::promise<void>>();
+	std::shared_future<void> released = release->get_future().share();
+	auto chat = std::make_shared<HookedChat>([released](int, HookedChat::Stream) -> scg::error::Error {
+		released.wait();
+		return nullptr;
+	});
+	auto server = startTcpChatServer(port, chat, limit);
+
+	RawSocket raw(port);
+	uint64_t streamID = 0;
+	for (int i = 0; i < 100; i++) {
+		streamID++;
+		TEST_CHECK(raw.write(openConnectFrame(streamID)));
+		TEST_CHECK(raw.write(cancelFrame(streamID)));
+	}
+	TEST_CHECK(waitFor([&]() { return chat->started >= limit; }, 3000));
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	TEST_CHECK(chat->started == limit);
+	TEST_MSG("%d handlers ran with a cap of %d", chat->started.load(), limit);
+
+	// Once the handlers return the slots are free again.
+	release->set_value();
+	TEST_CHECK(waitFor([&]() {
+		raw.write(openConnectFrame(++streamID));
+		return chat->started > limit;
+	}, 3000));
+	TEST_CHECK(shutdownWithin(server, 5000));
+}
+
+// However a handler ends, its maxConcurrentStreams slot is free by the time the
+// client can see the stream close, so a client at the cap can open its next
+// stream at once. This one does so while the CLOSE is still being sent.
+void test_stream_reopen_at_cap() {
+	const int streams = 6; // two for each way of ending
+	auto chat = std::make_shared<HookedChat>([](int n, HookedChat::Stream) -> scg::error::Error {
+		if (n % 3 == 1) {
+			return scg::error::Error("failed");
+		}
+		if (n % 3 == 2) {
+			throw std::runtime_error("threw");
+		}
+		return nullptr;
+	});
+	auto transport = std::make_shared<FakeServerTransport>();
+	scg::rpc::ServerConfig cfg;
+	cfg.transport = transport;
+	cfg.errorHandler = [](const scg::error::Error&) {};
+	cfg.maxConcurrentStreams = 1;
+	auto server = std::make_shared<scg::rpc::Server>(cfg);
+	pingpong::registerChatServer(server.get(), chat);
+	TEST_CHECK(!server->start());
+
+	auto conn = std::make_shared<FakeConnection>();
+	std::atomic<uint64_t> streamID{0};
+	auto openNext = [&]() {
+		uint64_t id = ++streamID;
+		if (id <= streams) {
+			conn->deliver(scg::rpc::serializeStreamOpen(scg::context::Context(), id, pingpong::chatServerID, pingpong::chatServer_ConnectID));
+		}
+	};
+	conn->onSend = openNext; // the handlers send nothing, so this is a CLOSE
+	transport->accept(conn);
+	openNext();
+
+	TEST_CHECK(waitFor([&]() { return conn->sent().size() == streams; }, 3000));
+	TEST_CHECK(chat->started == streams);
+	TEST_MSG("%d of %d streams were served", chat->started.load(), streams);
+	TEST_CHECK(shutdownWithin(server, 5000));
+}
+
+// The server's own rejections carry an error code after the message, so a client
+// can tell them from an error returned by a handler, which carries none.
+void test_tcp_error_codes() {
+	const int port = 19412;
+	scg::tcp::ServerTransportConfig tcfg;
+	tcfg.port = port;
+	scg::rpc::ServerConfig cfg;
+	cfg.transport = std::make_shared<scg::tcp::ServerTransportTCP>(tcfg);
+	cfg.errorHandler = [](const scg::error::Error&) {};
+	cfg.maxPendingRequests = 1;
+	auto server = std::make_shared<scg::rpc::Server>(cfg);
+	pingpong::registerPingPongServer(server.get(), std::make_shared<CountingPingPong>());
+	TEST_CHECK(!server->start());
+
+	RawSocket raw(port);
+	// The first request occupies the only slot, so the second is rejected at once.
+	TEST_CHECK(raw.write(framed(pingRequest(1, "sleep", "300"))));
+	TEST_CHECK(raw.write(framed(pingRequest(2, "sleep", "300"))));
+	auto busy = parseReply(raw.readFrame(3000));
+	TEST_CHECK(busy.requestID == 2);
+	TEST_CHECK(busy.type == scg::rpc::ERROR_RESPONSE);
+	TEST_CHECK(busy.message == "server overloaded");
+	TEST_CHECK(busy.code == scg::rpc::ERROR_CODE_SERVER_BUSY);
+	TEST_MSG("code = %d", busy.code);
+	auto served = parseReply(raw.readFrame(3000));
+	TEST_CHECK(served.requestID == 1);
+	TEST_CHECK(served.type == scg::rpc::MESSAGE_RESPONSE);
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(50)); // let the slot free up
+	TEST_CHECK(raw.write(framed(pingRequest(3, "throw", "1"))));
+	auto failed = parseReply(raw.readFrame(3000));
+	TEST_CHECK(failed.requestID == 3);
+	TEST_CHECK(failed.type == scg::rpc::ERROR_RESPONSE);
+	TEST_CHECK(contains(failed.message, "ping exploded"));
+	TEST_CHECK(failed.code == 0);
+	server->shutdown();
+}
+
+// A request still queued when the server shuts down is answered, with the code
+// that says its handler never ran.
+void test_shutdown_answers_queued_requests() {
+	// The first two handlers wait to be released.
+	struct Blocking : pingpong::PingPongServer {
+		std::promise<void> release[2];
+		std::atomic<int> started{0};
+		std::pair<pingpong::PongResponse, scg::error::Error> ping(const scg::context::Context&, const pingpong::PingRequest&) override {
+			int n = started++;
+			if (n < 2) {
+				release[n].get_future().wait();
+			}
+			return std::make_pair(pingpong::PongResponse(), nullptr);
+		}
+	};
+	auto impl = std::make_shared<Blocking>();
+	auto transport = std::make_shared<FakeServerTransport>();
+	scg::rpc::ServerConfig cfg;
+	cfg.transport = transport;
+	cfg.errorHandler = [](const scg::error::Error&) {};
+	cfg.workerThreads = 2;
+	auto server = std::make_shared<scg::rpc::Server>(cfg);
+	pingpong::registerPingPongServer(server.get(), impl);
+	TEST_CHECK(!server->start());
+	auto conn = std::make_shared<FakeConnection>();
+	transport->accept(conn);
+
+	// Two requests occupy both workers and a third is queued.
+	conn->deliver(pingRequest(1, "k", "v"));
+	conn->deliver(pingRequest(2, "k", "v"));
+	TEST_CHECK(waitFor([&]() { return impl->started == 2; }, 3000));
+	conn->deliver(pingRequest(3, "k", "v"));
+
+	auto done = std::make_shared<std::atomic<bool>>(false);
+	std::thread([server, done]() {
+		server->shutdown();
+		*done = true;
+	}).detach();
+	TEST_CHECK(waitFor([&]() { return !server->isRunning(); }, 3000));
+
+	// One worker moves on to the queued request while shutdown() still waits for
+	// the other.
+	impl->release[0].set_value();
+	TEST_CHECK(waitFor([&]() { return conn->sent().size() == 2; }, 3000));
+	bool answered = false;
+	for (const auto& frame : conn->sent()) {
+		auto reply = parseReply(frame);
+		if (reply.requestID == 3) {
+			answered = true;
+			TEST_CHECK(reply.type == scg::rpc::ERROR_RESPONSE);
+			TEST_CHECK(reply.message == "server shutting down");
+			TEST_CHECK(reply.code == scg::rpc::ERROR_CODE_SERVER_SHUTTING_DOWN);
+			TEST_MSG("code = %d", reply.code);
+		}
+	}
+	TEST_CHECK(answered);
+	TEST_CHECK(!*done);
+	impl->release[1].set_value();
+	TEST_CHECK(waitFor([&]() { return done->load(); }, 5000));
+	TEST_CHECK(impl->started == 2);
+}
+
 // helper method to reduce redundant test typing
 #define TEST(x) {#x, x}
 
@@ -464,5 +977,13 @@ TEST_LIST = {
 	TEST(test_tcp_write_queue_bound),
 	TEST(test_tcp_connect_timeout_zero_and_max),
 	TEST(test_tcp_loop_state_contract),
+	TEST(test_tcp_io_threads),
+	TEST(test_tcp_body_allocation),
+	TEST(test_tcp_stream_handle_after_return),
+	TEST(test_tcp_stream_id_reuse),
+	TEST(test_tcp_stream_cap_counts_handlers),
+	TEST(test_stream_reopen_at_cap),
+	TEST(test_tcp_error_codes),
+	TEST(test_shutdown_answers_queued_requests),
 	{ NULL, NULL }
 };

@@ -160,6 +160,53 @@ func TestAcceptCloseRace(t *testing.T) {
 	assert.NotContains(t, logged.String(), "panic", "the HTTP handler panicked:\n%s", logged.String())
 }
 
+// TestConnectionBurstIsNotDropped: clients that connect faster than the server
+// calls Accept must wait their turn, not be disconnected.
+func TestConnectionBurstIsNotDropped(t *testing.T) {
+	const clients = 64
+	st, port := listenLocal(t, ServerTransportConfig{})
+	for i := 0; i < clients; i++ {
+		require.NoError(t, dialLocal(t, port, ClientTransportConfig{}).Send([]byte{byte(i)}, 0))
+	}
+	time.Sleep(50 * time.Millisecond) // let the server side catch up
+
+	seen := map[byte]bool{}
+	for i := 0; i < clients; i++ {
+		b, err := acceptOne(t, st).Receive()
+		require.NoError(t, err)
+		seen[b[0]] = true
+	}
+	assert.Len(t, seen, clients)
+}
+
+// TestCloseDropsUnacceptedConnections: closing the transport disconnects
+// clients that Accept never took, and ends Accept.
+func TestCloseDropsUnacceptedConnections(t *testing.T) {
+	st, port := listenLocal(t, ServerTransportConfig{})
+	var clients []rpc.Connection
+	for i := 0; i < 3; i++ {
+		clients = append(clients, dialLocal(t, port, ClientTransportConfig{}))
+	}
+	time.Sleep(50 * time.Millisecond)
+	require.NoError(t, st.Close())
+
+	for _, c := range clients {
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := c.Receive()
+			errCh <- err
+		}()
+		select {
+		case err := <-errCh:
+			assert.Error(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("a connection that was never accepted is still open after Close")
+		}
+	}
+	_, err := st.Accept()
+	assert.ErrorIs(t, err, rpc.ErrTransportClosed)
+}
+
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }

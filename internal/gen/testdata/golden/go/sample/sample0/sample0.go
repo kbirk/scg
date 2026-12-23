@@ -364,8 +364,14 @@ func (s *auth_Stub) HandleWrapper(ctx context.Context, middleware []rpc.Middlewa
 
 	switch methodID {
 	case authServer_AuthenticateID:
+		if err := rpc.CheckSchema(ctx, "Auth.Authenticate", 0xd91f9cc13b672af8); err != nil {
+			return rpc.RespondWithError(requestID, err)
+		}
 		return s.handleAuthenticate(ctx, middleware, requestID, reader)
 	case authServer_RenewSessionID:
+		if err := rpc.CheckSchema(ctx, "Auth.RenewSession", 0x9224dca25ac0efe8); err != nil {
+			return rpc.RespondWithError(requestID, err)
+		}
 		return s.handleRenewSession(ctx, middleware, requestID, reader)
 	default:
 		return rpc.RespondWithError(requestID, fmt.Errorf("unrecognized methodID %d", methodID))
@@ -403,7 +409,7 @@ func NewAuthClient(client *rpc.Client) *AuthClient {
 func (c *AuthClient) Authenticate(ctx context.Context, req *AuthRequest) (*AuthResponse, error) {
 
 	handler := func(ctx context.Context, req rpc.Message) (rpc.Message, error) {
-		reader, err := c.client.Call(ctx, authServerID, authServer_AuthenticateID, req)
+		reader, err := c.client.CallWithSchema(ctx, authServerID, authServer_AuthenticateID, 0xd91f9cc13b672af8, req)
 		if err != nil {
 			return nil, err
 		}
@@ -431,7 +437,7 @@ func (c *AuthClient) Authenticate(ctx context.Context, req *AuthRequest) (*AuthR
 func (c *AuthClient) RenewSession(ctx context.Context, req *Token) (*Token, error) {
 
 	handler := func(ctx context.Context, req rpc.Message) (rpc.Message, error) {
-		reader, err := c.client.Call(ctx, authServerID, authServer_RenewSessionID, req)
+		reader, err := c.client.CallWithSchema(ctx, authServerID, authServer_RenewSessionID, 0x9224dca25ac0efe8, req)
 		if err != nil {
 			return nil, err
 		}

@@ -17,6 +17,9 @@
 #endif
 
 #include <acutest.h>
+#ifdef _WIN32
+#include <tlhelp32.h>
+#endif
 
 #include "scg/serialize.h"
 #include "scg/server.h"
@@ -26,6 +29,7 @@
 #include "pingpong/pingpong.h"
 #include "basic/service.h"
 #include "chat_impl.h"
+#include "probe.h"
 
 // ============================================================================
 // Transport Factory Interface (similar to Go's TransportFactory)
@@ -1138,6 +1142,99 @@ inline void runContextTimeoutRecoveryTest(TestContext& ctx) {
 	printf("Context Timeout Recovery test passed\n");
 }
 
+// The handler of a call sees the call's deadline and learns when the client has
+// given up on it or gone away.
+inline void runCallEndReachesHandlerTest(TestContext& ctx) {
+	printf("Running Call End Reaches Handler test...\n");
+
+	ctx.startServerWithSetup([](scg::rpc::Server* s) {
+		s->addMiddleware(probeMiddleware);
+		pingpong::registerPingPongServer(s, std::make_shared<PingPongServerImpl>());
+	});
+	auto observer = ctx.createClient();
+	pingpong::PingPongClient observing(observer);
+	auto outcomeOf = [&](const std::string& name) {
+		int32_t outcome = PROBE_PENDING;
+		for (int i = 0; i < 150 && outcome == PROBE_PENDING; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			scg::context::Context c;
+			c.put("probe-result", name);
+			auto [res, err] = observing.ping(c, pingpong::PingRequest());
+			TEST_CHECK(err == nullptr);
+			outcome = res.pong.count;
+		}
+		return outcome;
+	};
+	auto suffix = "-" + scg::type::uuid::random().toString();
+
+	{
+		scg::context::Context c;
+		c.setDeadline(std::chrono::system_clock::now() + std::chrono::milliseconds(200));
+		c.put("probe", "deadline" + suffix);
+		TEST_CHECK(observing.ping(c, pingpong::PingRequest()).second != nullptr);
+		auto outcome = outcomeOf("deadline" + suffix);
+		TEST_CHECK(outcome == PROBE_DEADLINE);
+		TEST_MSG("outcome %d", int(outcome));
+	}
+	{
+		auto client = ctx.createClient();
+		std::thread caller([&]() {
+			scg::context::Context c;
+			c.put("probe", "disconnect" + suffix);
+			pingpong::PingPongClient pp(client);
+			TEST_CHECK(pp.ping(c, pingpong::PingRequest()).second != nullptr);
+		});
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		client->disconnect();
+		caller.join();
+		auto outcome = outcomeOf("disconnect" + suffix);
+		TEST_CHECK(outcome == PROBE_ENDED);
+		TEST_MSG("outcome %d", int(outcome));
+	}
+
+	observer->disconnect();
+	ctx.stopServer();
+	printf("Call End Reaches Handler test passed\n");
+}
+
+inline bool contains(const std::string& haystack, const std::string& needle) {
+	return haystack.find(needle) != std::string::npos;
+}
+
+// A client generated from other definitions of a method's messages is told so,
+// also by a server in the other language, and the connection stays usable.
+inline void runSchemaMismatchTest(TestContext& ctx) {
+	printf("Running Schema Mismatch test...\n");
+
+	ctx.startServerWithSetup([](scg::rpc::Server* s) {
+		pingpong::registerPingPongServer(s, std::make_shared<PingPongServerImpl>());
+		pingpong::registerChatServer(s, std::make_shared<ChatServerImpl>());
+	});
+	auto client = ctx.createClient();
+	pingpong::PingPongClient pp(client);
+
+	scg::context::Context c;
+	auto call = client->callWithSchema(c, pingpong::pingPongID, pingpong::pingPong_PingID, 1, pingpong::PingRequest());
+	TEST_CHECK(contains(call.second.message(), "schema mismatch") && contains(call.second.message(), "PingPong.Ping"));
+	TEST_MSG("%s", call.second.message().c_str());
+
+	auto [stream, err] = client->openStreamWithSchema(c, pingpong::chatID, pingpong::chat_ConnectID, 1);
+	TEST_CHECK(!err);
+	if (stream) {
+		scg::serialize::Reader reader({});
+		scg::error::Error ended;
+		TEST_CHECK(stream->recv(reader, ended) == scg::rpc::StreamRecvState::Closed);
+		TEST_CHECK(contains(ended.message(), "schema mismatch") && contains(ended.message(), "Chat.Connect"));
+		TEST_MSG("%s", ended.message().c_str());
+	}
+
+	TEST_CHECK(!pp.ping(c, pingpong::PingRequest()).second);
+
+	client->disconnect();
+	ctx.stopServer();
+	printf("Schema Mismatch test passed\n");
+}
+
 // Test multiple clients
 inline void runMultipleClientsTest(TestContext& ctx) {
 	printf("Running Multiple Clients test...\n");
@@ -1294,6 +1391,71 @@ inline void runStreamBidiTest(TestContext& ctx) {
 	client->disconnect();
 	ctx.stopServer();
 	printf("Stream Bidi test passed\n");
+}
+
+// Cancels streams and opens the next one on the same connection, polling with
+// tryRecv(), as a game client does when it moves between sessions. Every
+// cancellation must end the server's handler. Runs in-process and against an
+// external (cross-language) server.
+inline void runStreamCancelReopenTest(TestContext& ctx) {
+	printf("Running Stream Cancel/Reopen test...\n");
+
+	ctx.startServerWithSetup(registerStreamingServices);
+	auto client = ctx.createClient();
+	pingpong::ChatClient chat(client);
+
+	// poll returns the next message, or one with empty text once the stream has
+	// closed or nothing arrives in time.
+	auto poll = [](pingpong::Chat_ConnectStreamClient& stream) {
+		for (int i = 0; i < 3000; i++) {
+			auto r = stream.tryRecv();
+			if (r.state == scg::rpc::StreamRecvState::Message) {
+				return r.message;
+			}
+			if (r.state == scg::rpc::StreamRecvState::Closed) {
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return pingpong::ChatMessage{};
+	};
+
+	pingpong::ChatMessage msg;
+	for (int i = 0; i < 20; i++) {
+		scg::context::Context cctx;
+		auto [stream, err] = chat.connect(cctx);
+		TEST_CHECK(err == nullptr);
+		if (err) { ctx.stopServer(); return; }
+		TEST_CHECK(poll(*stream).text == "welcome");
+		msg.text = "hi";
+		TEST_CHECK(stream->send(msg) == nullptr);
+		TEST_CHECK(stream->cancel() == nullptr);
+		TEST_CHECK(stream->send(msg) != nullptr);
+	}
+
+	scg::context::Context cctx;
+	auto [stream, err] = chat.connect(cctx);
+	TEST_CHECK(err == nullptr);
+	if (err) { ctx.stopServer(); return; }
+	TEST_CHECK(poll(*stream).text == "welcome");
+	int32_t active = 0;
+	for (int i = 0; i < 300 && active != 1; i++) {
+		msg.text = "active";
+		TEST_CHECK(stream->send(msg) == nullptr);
+		auto reply = poll(*stream);
+		TEST_CHECK(reply.text == "active");
+		if (reply.text != "active") {
+			break;
+		}
+		active = reply.seq;
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	TEST_CHECK(active == 1);
+	TEST_MSG("%d handlers still running", active);
+
+	client->disconnect();
+	ctx.stopServer();
+	printf("Stream Cancel/Reopen test passed\n");
 }
 
 // A server-side handler error surfaces on the client's next recv().
@@ -1871,8 +2033,24 @@ inline std::vector<uint8_t> oversizedOpenFrame() {
 	return streamFrameBytes(200, scg::rpc::STREAM_FRAME_OPEN, tail.bytes());
 }
 
-// currentThreadCount reads the process thread count (Linux /proc) for the leak test.
+// currentThreadCount returns the number of threads of this process (-1 if unknown).
 inline int currentThreadCount() {
+#ifdef _WIN32
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) {
+		return -1;
+	}
+	int count = 0;
+	THREADENTRY32 entry{};
+	entry.dwSize = sizeof(entry);
+	for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+		if (entry.th32OwnerProcessID == GetCurrentProcessId()) {
+			count++;
+		}
+	}
+	CloseHandle(snapshot);
+	return count;
+#else
 	std::ifstream f("/proc/self/status");
 	std::string line;
 	while (std::getline(f, line)) {
@@ -1885,6 +2063,7 @@ inline int currentThreadCount() {
 		}
 	}
 	return -1;
+#endif
 }
 
 inline void expectKeepaliveTimeout(pingpong::ChatClient& chatClient) {
@@ -2384,10 +2563,6 @@ inline int currentFdCount() {
 #endif
 }
 
-inline bool contains(const std::string& haystack, const std::string& needle) {
-	return haystack.find(needle) != std::string::npos;
-}
-
 // Server shutdown must close live connections (in-flight calls fail fast with
 // a connection error instead of hanging), wait for in-flight handlers, and leave
 // later calls failing fast too — before and after the Server is destroyed.
@@ -2609,7 +2784,11 @@ inline void runConnectionLeakTest(TestContext& ctx) {
 		client->disconnect();
 	};
 
-	cycle();
+	// The first connection on each of the server's I/O threads sets it up, which
+	// takes a few descriptors; there are at most 4 threads by default.
+	for (int i = 0; i < 8; i++) {
+		cycle();
+	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(300));
 	int fdsBefore = currentFdCount();
 	int threadsBefore = currentThreadCount();
@@ -2618,10 +2797,8 @@ inline void runConnectionLeakTest(TestContext& ctx) {
 	for (int i = 0; i < N; i++) {
 		cycle();
 	}
-	// Closed connections must release their sockets. websocketpp's TLS server
-	// keeps a gracefully closed socket until its TLS shutdown completes (up to
-	// its 5 s socket-shutdown timeout, because the client waits for the server
-	// to drop TCP first), so poll rather than sample once.
+	// Closed connections must release their sockets. The server closes its end a
+	// little after the client is done, so poll rather than sample once.
 	int fdsAfter = currentFdCount();
 	int threadsAfter = currentThreadCount();
 	for (int i = 0; i < 160 && (fdsAfter > fdsBefore + 3 || threadsAfter > threadsBefore + 3); i++) {
@@ -3470,6 +3647,12 @@ inline void runTestSuite(const TestSuiteConfig& config) {
 		runStreamClientStreamingTest(ctx);
 	}
 
+	{
+		printf("\n=== Running Stream Cancel/Reopen Test ===\n");
+		TestContext ctx(config.factory, id++, config.maxRetries, config.useExternalServer);
+		runStreamCancelReopenTest(ctx);
+	}
+
 	// Tests that work with external server
 	{
 		printf("\n=== Running Concurrency Test ===\n");
@@ -3493,6 +3676,18 @@ inline void runTestSuite(const TestSuiteConfig& config) {
 		printf("\n=== Running Sequential Requests Test ===\n");
 		TestContext ctx(config.factory, id++, config.maxRetries, config.useExternalServer);
 		runSequentialRequestsTest(ctx);
+	}
+
+	{
+		printf("\n=== Running Call End Reaches Handler Test ===\n");
+		TestContext ctx(config.factory, id++, config.maxRetries, config.useExternalServer);
+		runCallEndReachesHandlerTest(ctx);
+	}
+
+	{
+		printf("\n=== Running Schema Mismatch Test ===\n");
+		TestContext ctx(config.factory, id++, config.maxRetries, config.useExternalServer);
+		runSchemaMismatchTest(ctx);
 	}
 
 	printf("\n=== All Tests Completed ===\n");

@@ -39,7 +39,8 @@ type ServerTransportTLS struct {
 	HandshakeTimeout   time.Duration
 	listener           net.Listener
 	tlsConfig          *tls.Config
-	connCh             chan rpc.Connection
+	connCh             chan rpc.Connection // unbuffered: a connection is either taken by Accept or closed
+	closeCh            chan struct{}       // closed by Close
 	mu                 sync.Mutex
 	closed             bool
 }
@@ -69,7 +70,8 @@ func NewServerTransportTLS(config ServerTransportTLSConfig) *ServerTransportTLS 
 		MaxRecvMessageSize: recvSizeOrDefault(config.MaxRecvMessageSize),
 		WriteTimeout:       config.WriteTimeout,
 		HandshakeTimeout:   config.HandshakeTimeout,
-		connCh:             make(chan rpc.Connection, 16),
+		connCh:             make(chan rpc.Connection),
+		closeCh:            make(chan struct{}),
 	}
 }
 
@@ -140,29 +142,24 @@ func (t *ServerTransportTLS) handshake(raw net.Conn) {
 	t.deliver(newTCPConnection(tlsConn, t.MaxSendMessageSize, t.MaxRecvMessageSize, t.WriteTimeout))
 }
 
-// deliver hands an accepted connection to Accept, closing it if the transport
-// is closed or the backlog is full. The lock is held across the (non-blocking)
-// send so Close cannot close the channel underneath it.
+// deliver hands an accepted connection to Accept, waiting until it is taken, and
+// closes it if the transport is closed first. It runs on the connection's own
+// handshake goroutine, so waiting does not hold up other clients.
 func (t *ServerTransportTLS) deliver(c *TCPConnection) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
-		c.Close()
-		return
-	}
 	select {
 	case t.connCh <- c:
-	default:
+	case <-t.closeCh:
 		c.Close()
 	}
 }
 
 func (t *ServerTransportTLS) Accept() (rpc.Connection, error) {
-	conn, ok := <-t.connCh
-	if !ok {
+	select {
+	case conn := <-t.connCh:
+		return conn, nil
+	case <-t.closeCh:
 		return nil, rpc.ErrTransportClosed
 	}
-	return conn, nil
 }
 
 func (t *ServerTransportTLS) Close() error {
@@ -174,7 +171,7 @@ func (t *ServerTransportTLS) Close() error {
 	}
 
 	t.closed = true
-	close(t.connCh)
+	close(t.closeCh)
 
 	if t.listener != nil {
 		return t.listener.Close()

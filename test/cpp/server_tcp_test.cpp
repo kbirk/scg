@@ -8,6 +8,7 @@
 #include "scg/tcp/transport_server.h"
 #include "pingpong/pingpong.h"
 #include "chat_impl.h"
+#include "probe.h"
 
 std::atomic<bool> running(true);
 
@@ -57,6 +58,7 @@ int main() {
 	auto server = std::make_shared<scg::rpc::Server>(config);
 
 	// Create and register service implementation
+	server->addMiddleware(probeMiddleware);
 	auto impl = std::make_shared<PingPongServerImpl>();
 	pingpong::registerPingPongServer(server.get(), impl);
 	pingpong::registerChatServer(server.get(), std::make_shared<ChatServerImpl>());

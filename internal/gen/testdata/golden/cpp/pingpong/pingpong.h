@@ -1553,12 +1553,17 @@ public:
 	}
 
 	scg::error::Error handleStreamWrapper(const scg::context::Context& ctx, std::shared_ptr<scg::rpc::ServerStream> stream, uint64_t methodID) {
-		(void)ctx;
 		switch (methodID) {
 		case chatServer_ConnectID: {
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "Chat.Connect", 0x4922b46d3b99d728ULL)) {
+				return stream->reject(mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			return impl_->connect(std::make_shared<Chat_ConnectStreamServer>(stream));
 		}
 		case chatServer_SubscribeID: {
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "Chat.Subscribe", 0x9efb18da3b8938a3ULL)) {
+				return stream->reject(mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			scg::serialize::Reader reader({});
 			scg::error::Error recvErr;
 			auto state = stream->recv(reader, recvErr);
@@ -1573,6 +1578,9 @@ public:
 			return impl_->subscribe(req, std::make_shared<Chat_SubscribeStreamServer>(stream));
 		}
 		case chatServer_UploadID: {
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "Chat.Upload", 0x17e408ee4b1725d4ULL)) {
+				return stream->reject(mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			auto [resp, uerr] = impl_->upload(std::make_shared<Chat_UploadStreamServer>(stream));
 			if (uerr) {
 				return uerr;
@@ -1664,6 +1672,9 @@ public:
 		}
 		switch (methodID) {
 		case pingPongServer_PingID:
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "PingPong.Ping", 0x97a911d1e7131404ULL)) {
+				return scg::rpc::respondWithError(requestID, mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			return handlePing(ctx, middleware, requestID, reader);
 		default:
 			return scg::rpc::respondWithError(requestID, scg::error::Error("Unrecognized method ID: " + std::to_string(methodID)));
@@ -1671,8 +1682,8 @@ public:
 	}
 
 	scg::error::Error handleStreamWrapper(const scg::context::Context& ctx, std::shared_ptr<scg::rpc::ServerStream> stream, uint64_t methodID) {
-		(void)ctx;
 		// no streaming methods
+		(void)ctx;
 		(void)stream;
 		return scg::error::Error("Unrecognized stream method ID: " + std::to_string(methodID));
 	}
@@ -1899,7 +1910,7 @@ public:
 	
 	inline std::pair<std::shared_ptr<Chat_ConnectStreamClient>, scg::error::Error> connect(const scg::context::Context& ctx) const
 	{
-		auto [stream, err] = client_->openStream(ctx, chatID, chat_ConnectID);
+		auto [stream, err] = client_->openStreamWithSchema(ctx, chatID, chat_ConnectID, 0x4922b46d3b99d728ULL);
 		if (err) {
 			return std::make_pair(nullptr, err);
 		}
@@ -1908,7 +1919,7 @@ public:
 	
 	inline std::pair<std::shared_ptr<Chat_SubscribeStreamClient>, scg::error::Error> subscribe(const scg::context::Context& ctx, const ::pingpong::SubscribeRequest& req) const
 	{
-		auto [stream, err] = client_->openStream(ctx, chatID, chat_SubscribeID);
+		auto [stream, err] = client_->openStreamWithSchema(ctx, chatID, chat_SubscribeID, 0x9efb18da3b8938a3ULL);
 		if (err) {
 			return std::make_pair(nullptr, err);
 		}
@@ -1926,7 +1937,7 @@ public:
 	
 	inline std::pair<std::shared_ptr<Chat_UploadStreamClient>, scg::error::Error> upload(const scg::context::Context& ctx) const
 	{
-		auto [stream, err] = client_->openStream(ctx, chatID, chat_UploadID);
+		auto [stream, err] = client_->openStreamWithSchema(ctx, chatID, chat_UploadID, 0x17e408ee4b1725d4ULL);
 		if (err) {
 			return std::make_pair(nullptr, err);
 		}
@@ -1995,7 +2006,7 @@ public:
 			if (!typedReq) {
 				return std::make_pair(nullptr, scg::error::Error("Invalid request type"));
 			}
-			auto [reader, err] = client_->call(ctx, pingPongID, pingPong_PingID, *typedReq);
+			auto [reader, err] = client_->callWithSchema(ctx, pingPongID, pingPong_PingID, 0x97a911d1e7131404ULL, *typedReq);
 			if (err) {
 				return std::make_pair(nullptr, err);
 			}

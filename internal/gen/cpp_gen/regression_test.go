@@ -143,7 +143,7 @@ func TestMiddlewareRequestIsUsedAndRawPointerCtorIsDeprecated(t *testing.T) {
 	h := generateCppTree(t, "", p)["a.h"]
 	assert.Contains(t, h, "dynamic_cast<const ::e::Req*>(&r)")
 	assert.Contains(t, h, "impl_->fetch(handlerCtx, *typedReq)")
-	assert.Contains(t, h, "client_->call(ctx, sID, s_FetchID, *typedReq)")
+	assert.Regexp(t, `client_->callWithSchema\(ctx, sID, s_FetchID, 0x[0-9a-f]{16}ULL, \*typedReq\)`, h)
 	assert.NotContains(t, h, "[this, &req]")
 	assert.NotContains(t, h, "[this, req, resp]")
 	assert.Contains(t, h, "[[deprecated(\"takes ownership of the raw pointer")

@@ -16,6 +16,7 @@ type ServiceMethodArgs struct {
 	MethodID                 uint64
 	MethodRequestStructName  string
 	MethodResponseStructName string
+	Schema                   string // fingerprint of the messages, as a literal
 }
 
 type ServiceStreamMethodArgs struct {
@@ -26,6 +27,7 @@ type ServiceStreamMethodArgs struct {
 	StreamTypeName       string
 	ReqStructName        string // request (argument) message — server receives
 	RespStructName       string // response (return) message — server sends
+	Schema               string // fingerprint of the messages, as a literal
 }
 
 type ServerArgs struct {
@@ -93,6 +95,9 @@ func (s *{{$.ServerStubStructName}}) HandleWrapper(ctx context.Context, middlewa
 
 	switch methodID { {{- range .ServiceMethods}}
 	case {{.MethodIDVarName}}:
+		if err := rpc.CheckSchema(ctx, "{{$.ServiceName}}.{{.MethodNamePascalCase}}", {{.Schema}}); err != nil {
+			return rpc.RespondWithError(requestID, err)
+		}
 		return s.handle{{.MethodNamePascalCase}}(ctx, middleware, requestID, reader){{end}}
 	default:
 		return rpc.RespondWithError(requestID, fmt.Errorf("unrecognized methodID %d", methodID))
@@ -102,6 +107,9 @@ func (s *{{$.ServerStubStructName}}) HandleWrapper(ctx context.Context, middlewa
 func (s *{{$.ServerStubStructName}}) HandleStreamWrapper(ctx context.Context, stream *rpc.ServerStream, methodID uint64) error {
 	switch methodID { {{- range .ServiceStreamMethods}}
 	case {{.MethodIDVarName}}:
+		if err := rpc.CheckSchema(stream.Context(), "{{$.ServiceName}}.{{.MethodNamePascalCase}}", {{.Schema}}); err != nil {
+			return err
+		}
 		{{if eq .Kind "bidi"}}return s.impl.{{.MethodNamePascalCase}}(&{{.StreamTypeName}}{stream: stream}){{else if eq .Kind "server"}}reader, err := stream.Recv()
 		if err != nil {
 			return err
@@ -192,6 +200,12 @@ func streamServerTypeName(serviceName string, methodName string) string {
 	return fmt.Sprintf("%s_%sStreamServer", util.EnsurePascalCase(serviceName), util.EnsurePascalCase(methodName))
 }
 
+// schemaLiteral returns the fingerprint of a method's messages as it appears in
+// generated code.
+func schemaLiteral(method *parse.ServiceMethodDefinition) string {
+	return fmt.Sprintf("0x%016x", method.Schema)
+}
+
 // streamKind classifies a streaming method by which sides stream.
 func streamKind(method *parse.ServiceMethodDefinition) string {
 	if method.ArgumentStream && method.ReturnStream {
@@ -261,6 +275,7 @@ func generateServerGoCode(pkg *parse.Package, svc *parse.ServiceDefinition) (str
 				StreamTypeName:       streamServerTypeName(svc.Name, name),
 				ReqStructName:        methodArgType,
 				RespStructName:       methodRetType,
+				Schema:               schemaLiteral(method),
 			})
 			continue
 		}
@@ -272,6 +287,7 @@ func generateServerGoCode(pkg *parse.Package, svc *parse.ServiceDefinition) (str
 			MethodID:                 methodID,
 			MethodRequestStructName:  methodArgType,
 			MethodResponseStructName: methodRetType,
+			Schema:                   schemaLiteral(method),
 		})
 	}
 

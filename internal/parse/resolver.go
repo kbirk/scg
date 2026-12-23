@@ -319,11 +319,13 @@ var hashRPCName = util.HashStringToUInt64
 // assignRPCIDs assigns wire IDs to every service and method. IDs are the
 // FNV-1a hash of the package-qualified names "pkg.Service" and
 // "pkg.Service/Method", so identically named services in different packages
-// do not collide. Collisions are checked across every package in the parse.
+// do not collide. Collisions are checked across every package in the parse. Each
+// method is also given the fingerprint of the types it exchanges.
 func assignRPCIDs(parse *Parse) *ParsingError {
 
 	serviceIDs := map[uint64]string{}
 	methodIDs := map[uint64]string{}
+	schemas := newSchemaHasher(parse)
 
 	for _, pkgName := range sortedKeys(parse.Packages) {
 		pkg := parse.Packages[pkgName]
@@ -350,6 +352,7 @@ func assignRPCIDs(parse *Parse) *ParsingError {
 					}, svc.File)
 				}
 				methodIDs[method.ID] = qualifiedMethod
+				method.Schema = schemas.method(method)
 			}
 		}
 	}

@@ -68,6 +68,9 @@ func (s *somethingElse_Stub) HandleWrapper(ctx context.Context, middleware []rpc
 
 	switch methodID {
 	case somethingElseServer_AuthenticateAgainID:
+		if err := rpc.CheckSchema(ctx, "SomethingElse.AuthenticateAgain", 0xd91f9cc13b672af8); err != nil {
+			return rpc.RespondWithError(requestID, err)
+		}
 		return s.handleAuthenticateAgain(ctx, middleware, requestID, reader)
 	default:
 		return rpc.RespondWithError(requestID, fmt.Errorf("unrecognized methodID %d", methodID))
@@ -104,7 +107,7 @@ func NewSomethingElseClient(client *rpc.Client) *SomethingElseClient {
 func (c *SomethingElseClient) AuthenticateAgain(ctx context.Context, req *sample_name.AuthRequest) (*sample_name.AuthResponse, error) {
 
 	handler := func(ctx context.Context, req rpc.Message) (rpc.Message, error) {
-		reader, err := c.client.Call(ctx, somethingElseServerID, somethingElseServer_AuthenticateAgainID, req)
+		reader, err := c.client.CallWithSchema(ctx, somethingElseServerID, somethingElseServer_AuthenticateAgainID, 0xd91f9cc13b672af8, req)
 		if err != nil {
 			return nil, err
 		}

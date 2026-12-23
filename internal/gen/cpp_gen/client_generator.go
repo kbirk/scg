@@ -16,6 +16,7 @@ type ClientMethodArgs struct {
 	MethodID                 uint64
 	MethodRequestStructName  string
 	MethodResponseStructName string
+	Schema                   string
 }
 
 type ClientStreamMethodArgs struct {
@@ -26,6 +27,7 @@ type ClientStreamMethodArgs struct {
 	StreamTypeName      string
 	ReqStructName       string // request (argument) message
 	RespStructName      string // response (return) message
+	Schema              string
 }
 
 type ClientArgs struct {
@@ -181,7 +183,7 @@ public:
 			if (!typedReq) {
 				return std::make_pair(nullptr, scg::error::Error("Invalid request type"));
 			}
-			auto [reader, err] = client_->call(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}}, *typedReq);
+			auto [reader, err] = client_->callWithSchema(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}}, {{.Schema}}, *typedReq);
 			if (err) {
 				return std::make_pair(nullptr, err);
 			}
@@ -200,7 +202,7 @@ public:
 	{{end}}{{range .ClientStreamMethods}}
 	{{if eq .Kind "server"}}inline std::pair<std::shared_ptr<{{.StreamTypeName}}>, scg::error::Error> {{.MethodNameCamelCase}}(const scg::context::Context& ctx, const {{.ReqStructName}}& req) const
 	{
-		auto [stream, err] = client_->openStream(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}});
+		auto [stream, err] = client_->openStreamWithSchema(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}}, {{.Schema}});
 		if (err) {
 			return std::make_pair(nullptr, err);
 		}
@@ -216,7 +218,7 @@ public:
 		return std::make_pair(handle, nullptr);
 	}{{else}}inline std::pair<std::shared_ptr<{{.StreamTypeName}}>, scg::error::Error> {{.MethodNameCamelCase}}(const scg::context::Context& ctx) const
 	{
-		auto [stream, err] = client_->openStream(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}});
+		auto [stream, err] = client_->openStreamWithSchema(ctx, {{$.ServiceIDVarName}}, {{.MethodIDVarName}}, {{.Schema}});
 		if (err) {
 			return std::make_pair(nullptr, err);
 		}
@@ -326,6 +328,7 @@ func generateClientCppCode(pkg *parse.Package, svc *parse.ServiceDefinition) (st
 				StreamTypeName:      streamClientTypeName(svc.Name, name),
 				ReqStructName:       methodArgType,
 				RespStructName:      methodRetType,
+				Schema:              schemaLiteral(method),
 			})
 			continue
 		}
@@ -337,6 +340,7 @@ func generateClientCppCode(pkg *parse.Package, svc *parse.ServiceDefinition) (st
 			MethodID:                 methodID,
 			MethodRequestStructName:  methodArgType,
 			MethodResponseStructName: methodRetType,
+			Schema:                   schemaLiteral(method),
 		})
 	}
 

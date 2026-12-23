@@ -1,12 +1,11 @@
 #pragma once
 
-#ifndef ASIO_STANDALONE
-#define ASIO_STANDALONE
-#endif
+#include "scg/ws/config.h"
 #include <websocketpp/config/asio_client.hpp>
 #include <websocketpp/client.hpp>
 
 #include "scg/ws/detail.h"
+#include "scg/ws/tls_config.h"
 #include "scg/transport.h"
 #include "scg/error.h"
 #include "scg/logger.h"
@@ -33,7 +32,7 @@ struct ClientTransportTLSConfig {
 	std::chrono::milliseconds connectTimeout = DEFAULT_CONNECT_TIMEOUT;
 };
 
-typedef websocketpp::client<websocketpp::config::asio_tls_client> client_tls;
+typedef websocketpp::client<detail::TlsConfig<websocketpp::config::asio_tls_client>> client_tls;
 
 // ConnectionWSTLS is the client-side secure WebSocket connection.
 using ConnectionWSTLS = detail::WSConnection<client_tls>;

@@ -21,11 +21,12 @@
 #include "scg/transport.h"
 #include "scg/error.h"
 #include "scg/logger.h"
-#include <array>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <cstring>
 #include <future>
 #include <functional>
 #include <memory>
@@ -57,6 +58,30 @@ namespace detail {
 // shut.
 constexpr std::chrono::milliseconds CLOSE_FLUSH_TIMEOUT{1000};
 
+// INITIAL_BODY_ALLOC is the most memory allocated for a frame on the strength of
+// its length header alone, so a peer cannot make this side allocate the full
+// receive limit by sending only a header. Once that much of a larger body has
+// arrived, its full length is reserved (growing in steps would copy the data
+// each time), but the buffer is still only filled in as data arrives, to at most
+// BODY_GROWTH times what has been received.
+constexpr size_t INITIAL_BODY_ALLOC = 64u << 10; // 64 KiB
+constexpr size_t BODY_GROWTH = 4;
+
+// Frames are read through a buffer, so many small ones take a single system call.
+// It starts small, as most connections are idle most of the time, and doubles up
+// to the maximum as reads fill it. Frames that don't fit are read in place.
+constexpr size_t MIN_READ_BUFFER = 4u << 10;  // 4 KiB
+constexpr size_t MAX_READ_BUFFER = 64u << 10; // 64 KiB
+
+// Frames queued while a write is under way go out together in the next one. A
+// write takes frames until it reaches either limit.
+constexpr size_t MAX_WRITE_BATCH = 256u << 10; // bytes, 256 KiB
+constexpr size_t MAX_WRITE_PIECES = 64;        // buffers (what one system call takes)
+
+// The capacity an idle connection keeps for its next write.
+constexpr size_t MAX_IDLE_BATCH = 16u << 10; // bytes
+constexpr size_t MAX_IDLE_QUEUE = 1024;      // frames
+
 // drainIoContext runs the completions left in a stopped io_context (aborted
 // operations on sockets closed during shutdown, posted closes, ...) so that no
 // queued handler keeps a connection alive. Every socket is closed by then, so
@@ -75,9 +100,9 @@ inline void drainIoContext(asio::io_context& io)
 struct PlainStreamOps {
 	static asio::ip::tcp::socket& lowest(asio::ip::tcp::socket& s) { return s; }
 
-	// Header and payload go out as one gathered write (writev), so the payload
-	// is never copied.
-	static constexpr size_t coalesceLimit = 0;
+	// Copying a small frame into a shared buffer is cheaper than another entry in
+	// a gathered write (writev); larger payloads are written from where they are.
+	static constexpr size_t coalesceLimit = 4u << 10;
 
 	static bool isCleanEof(const asio::error_code& ec) { return ec == asio::error::eof; }
 
@@ -91,8 +116,8 @@ struct PlainStreamOps {
 // StreamConnection is the length-prefixed (4-byte big-endian) framed connection
 // shared by the plain TCP and TCP+TLS transports, on both client and server.
 //
-// Threading: every socket operation, the write queue, the read buffers and the
-// user callbacks run on a per-connection strand. send()/sendOwned()/close() are
+// Threading: every socket operation, the read buffers and the user callbacks run
+// on a per-connection strand. send()/sendOwned()/close() are
 // safe from any thread. When constructed with an io_context keep-alive, the
 // connection holds the io_context so it can safely outlive its transport (the
 // transport closes it and drains pending handlers on shutdown).
@@ -147,32 +172,21 @@ public:
 		if (maxWriteQueueBytes_ > 0 && prev > 0 && prev + frameBytes > maxWriteQueueBytes_) {
 			queuedBytes_.fetch_sub(frameBytes, std::memory_order_relaxed);
 			SCG_LOG_ERROR("TCP write queue limit exceeded; failing connection");
-			failAsync("Write queue limit exceeded (peer is not reading)");
+			resetAsync("Write queue limit exceeded (peer is not reading)");
 			return error::Error("Write queue limit exceeded");
 		}
 
-		Outgoing out;
-		out.frameBytes = frameBytes;
-		out.header = {
-			static_cast<uint8_t>((len >> 24) & 0xFF),
-			static_cast<uint8_t>((len >> 16) & 0xFF),
-			static_cast<uint8_t>((len >> 8) & 0xFF),
-			static_cast<uint8_t>(len & 0xFF)};
-		if (len <= Ops::coalesceLimit) {
-			// Small TLS frames: one buffer, so header and payload share a record.
-			std::vector<uint8_t> combined;
-			combined.reserve(frameBytes);
-			combined.insert(combined.end(), out.header.begin(), out.header.end());
-			combined.insert(combined.end(), data.begin(), data.end());
-			out.payload = std::move(combined);
-			out.coalesced = true;
-		} else {
-			out.payload = std::move(data);
+		{
+			std::lock_guard<std::mutex> lock(writeMu_);
+			outbox_.push_back(std::move(data));
+			if (writeActive_) {
+				return nullptr; // the write under way picks it up when it ends
+			}
+			writeActive_ = true;
 		}
-
 		auto self = this->shared_from_this();
-		asio::post(strand_, [self, out = std::move(out)]() mutable {
-			self->enqueue(std::move(out));
+		asio::post(strand_, [self]() {
+			self->writeNext();
 		});
 		return nullptr;
 	}
@@ -247,98 +261,207 @@ public:
 	}
 
 private:
-	struct Outgoing {
-		std::array<uint8_t, 4> header{};
-		std::vector<uint8_t> payload;
-		size_t frameBytes = 0;
-		bool coalesced = false;
-	};
-
 	void startReading()
 	{
 		auto self = this->shared_from_this();
 		asio::post(strand_, [self]() {
-			self->readHeader();
+			self->readSome();
 		});
 	}
 
-	void enqueue(Outgoing&& out)
+	// writeNext starts writing the frames that are queued. With none left it marks
+	// the connection idle, so the next send starts a write itself.
+	void writeNext()
 	{
 		if (terminated_) {
-			queuedBytes_.fetch_sub(out.frameBytes, std::memory_order_relaxed);
+			dropWrites();
 			return;
 		}
-		bool idle = writeQueue_.empty();
-		writeQueue_.push_back(std::move(out));
-		if (idle) {
-			doWrite();
+		if (writePos_ == writeQueue_.size()) {
+			writeQueue_.clear();
+			writePos_ = 0;
+			// A burst must not leave an idle connection holding on to its memory.
+			if (writeQueue_.capacity() > MAX_IDLE_QUEUE) {
+				std::vector<std::vector<uint8_t>>().swap(writeQueue_);
+			}
+			std::lock_guard<std::mutex> lock(writeMu_);
+			writeQueue_.swap(outbox_);
+			if (writeQueue_.empty()) {
+				writeActive_ = false;
+			}
 		}
-	}
+		if (writeQueue_.empty()) {
+			if (batch_.capacity() > MAX_IDLE_BATCH) {
+				std::vector<uint8_t>().swap(batch_);
+			}
+			if (closePending_) {
+				finishCloseNow();
+			}
+			return;
+		}
 
-	void doWrite()
-	{
+		// Decide how many frames to take, and so how much batch_ must hold: the
+		// pieces point into it, so it must not grow while they are collected.
+		size_t frames = 0;
+		size_t copied = 0;
+		size_t pieces = 1;
+		batchBytes_ = 0;
+		while (writePos_ + frames < writeQueue_.size() && batchBytes_ < MAX_WRITE_BATCH && pieces + 2 <= MAX_WRITE_PIECES) {
+			size_t size = writeQueue_[writePos_ + frames++].size();
+			batchBytes_ += size + 4;
+			copied += 4;
+			if (size <= Ops::coalesceLimit) {
+				copied += size;
+			} else {
+				pieces += 2;
+			}
+		}
+		batch_.clear();
+		batch_.reserve(copied);
+		pieces_.clear();
+		size_t start = 0;
+		auto endPiece = [&]() {
+			if (batch_.size() > start) {
+				pieces_.push_back(asio::buffer(batch_.data() + start, batch_.size() - start));
+				start = batch_.size();
+			}
+		};
+		for (size_t i = 0; i < frames; ++i) {
+			const auto& payload = writeQueue_[writePos_ + i];
+			uint32_t len = static_cast<uint32_t>(payload.size());
+			for (int shift = 24; shift >= 0; shift -= 8) {
+				batch_.push_back(static_cast<uint8_t>(len >> shift));
+			}
+			if (payload.size() <= Ops::coalesceLimit) {
+				batch_.insert(batch_.end(), payload.begin(), payload.end());
+			} else {
+				endPiece();
+				pieces_.push_back(asio::buffer(payload));
+			}
+		}
+		endPiece();
+		batchFrames_ = frames;
+
 		auto self = this->shared_from_this();
 		auto onWritten = asio::bind_executor(strand_, [self](std::error_code ec, std::size_t /*length*/) {
 			self->onWrite(ec);
 		});
-		Outgoing& front = writeQueue_.front();
-		if (front.coalesced) {
-			asio::async_write(stream_, asio::buffer(front.payload), std::move(onWritten));
+		if (pieces_.size() == 1) {
+			asio::async_write(stream_, pieces_.front(), std::move(onWritten));
 		} else {
-			std::array<asio::const_buffer, 2> buffers = {
-				asio::buffer(front.header),
-				asio::buffer(front.payload)};
-			asio::async_write(stream_, buffers, std::move(onWritten));
+			asio::async_write(stream_, pieces_, std::move(onWritten));
 		}
 	}
 
 	void onWrite(const std::error_code& ec)
 	{
 		if (ec || terminated_) {
-			writeQueue_.clear();
-			queuedBytes_.store(0, std::memory_order_relaxed);
+			dropWrites();
 			if (!terminated_) {
-				SCG_LOG_ERROR("TCP write error: " + ec.message());
-				onTerminal(false, ec.message());
+				bool clean = closedLocally_.load(std::memory_order_acquire);
+				if (!clean) {
+					SCG_LOG_ERROR("TCP write error: " + ec.message());
+				}
+				onTerminal(clean, ec.message());
 			}
 			return;
 		}
-		queuedBytes_.fetch_sub(writeQueue_.front().frameBytes, std::memory_order_relaxed);
-		writeQueue_.pop_front();
-		if (!writeQueue_.empty()) {
-			doWrite();
-		} else if (closePending_) {
-			finishCloseNow();
+		queuedBytes_.fetch_sub(batchBytes_, std::memory_order_relaxed);
+		for (size_t i = 0; i < batchFrames_; ++i) {
+			std::vector<uint8_t>().swap(writeQueue_[writePos_ + i]);
 		}
+		writePos_ += batchFrames_;
+		writeNext();
 	}
 
-	void readHeader()
+	// dropWrites discards everything queued on a connection that is over. It
+	// leaves writeActive_ set: nothing more is written.
+	void dropWrites()
+	{
+		writeQueue_.clear();
+		writePos_ = 0;
+		std::lock_guard<std::mutex> lock(writeMu_);
+		outbox_.clear();
+		queuedBytes_.store(0, std::memory_order_relaxed);
+	}
+
+	// readSome reads whatever has arrived into the read buffer.
+	void readSome()
 	{
 		if (terminated_) {
 			return;
 		}
+		if (readBuffer_.empty()) {
+			readBuffer_.resize(MIN_READ_BUFFER);
+		}
 		auto self = this->shared_from_this();
-		asio::async_read(stream_, asio::buffer(readHeader_, 4),
-			asio::bind_executor(strand_, [self](std::error_code ec, std::size_t /*length*/) {
-				self->onHeader(ec);
+		stream_.async_read_some(asio::buffer(readBuffer_.data() + buffered_, readBuffer_.size() - buffered_),
+			asio::bind_executor(strand_, [self](std::error_code ec, std::size_t length) {
+				self->onRead(ec, length);
 			}));
 	}
 
-	void onHeader(const std::error_code& ec)
+	// onRead delivers the complete frames in the read buffer. What is left is the
+	// start of one more: it stays in the buffer if the whole frame fits there, and
+	// otherwise the rest is read straight into the frame's own memory.
+	void onRead(const std::error_code& ec, size_t length)
 	{
 		if (ec) {
 			onReadError(ec);
 			return;
 		}
-		uint32_t len = (uint32_t(readHeader_[0]) << 24) | (uint32_t(readHeader_[1]) << 16) | (uint32_t(readHeader_[2]) << 8) | uint32_t(readHeader_[3]);
-		if (maxRecvMessageSize_ > 0 && len > maxRecvMessageSize_) {
-			SCG_LOG_ERROR("TCP message size exceeds receive limit");
-			onTerminal(false, "Message size exceeds receive limit");
+		buffered_ += length;
+		bool full = buffered_ == readBuffer_.size();
+		size_t pos = 0;
+		while (buffered_ - pos >= 4) {
+			const uint8_t* at = readBuffer_.data() + pos;
+			uint32_t len = (uint32_t(at[0]) << 24) | (uint32_t(at[1]) << 16) | (uint32_t(at[2]) << 8) | uint32_t(at[3]);
+			if (maxRecvMessageSize_ > 0 && len > maxRecvMessageSize_) {
+				SCG_LOG_ERROR("TCP message size exceeds receive limit");
+				onTerminal(false, "Message size exceeds receive limit");
+				return;
+			}
+			size_t available = buffered_ - pos - 4;
+			if (available >= len) {
+				pos += 4 + size_t(len);
+				deliver(std::vector<uint8_t>(at + 4, at + 4 + len));
+				if (terminated_) {
+					return;
+				}
+				continue;
+			}
+			if (size_t(len) + 4 <= readBuffer_.size()) {
+				break;
+			}
+			bodyLen_ = len;
+			body_.clear();
+			body_.reserve((std::min)(bodyLen_, INITIAL_BODY_ALLOC));
+			body_.insert(body_.end(), at + 4, at + 4 + available);
+			buffered_ = 0;
+			readBody();
 			return;
 		}
-		body_.resize(len);
+		buffered_ -= pos;
+		if (pos > 0 && buffered_ > 0) {
+			std::memmove(readBuffer_.data(), readBuffer_.data() + pos, buffered_);
+		}
+		if (full && readBuffer_.size() < MAX_READ_BUFFER) {
+			readBuffer_.resize(readBuffer_.size() * 2);
+		}
+		readSome();
+	}
+
+	// readBody reads the next part of a frame too large for the read buffer.
+	// body_ holds exactly the bytes received so far; see INITIAL_BODY_ALLOC for
+	// how it grows.
+	void readBody()
+	{
+		size_t received = body_.size();
+		size_t next = (std::min)(bodyLen_, received < INITIAL_BODY_ALLOC ? INITIAL_BODY_ALLOC : received * BODY_GROWTH);
+		body_.reserve(received < INITIAL_BODY_ALLOC ? next : bodyLen_);
+		body_.resize(next);
 		auto self = this->shared_from_this();
-		asio::async_read(stream_, asio::buffer(body_),
+		asio::async_read(stream_, asio::buffer(body_.data() + received, next - received),
 			asio::bind_executor(strand_, [self](std::error_code ec, std::size_t /*length*/) {
 				self->onBody(ec);
 			}));
@@ -350,15 +473,23 @@ private:
 			onReadError(ec);
 			return;
 		}
+		if (body_.size() < bodyLen_) {
+			readBody();
+			return;
+		}
+		std::vector<uint8_t> frame = std::move(body_);
+		body_.clear();
+		deliver(std::move(frame));
+		readSome();
+	}
+
+	void deliver(std::vector<uint8_t>&& frame)
+	{
 		if (ownedMessageHandler_) {
-			// Hand the buffer over; the next frame allocates a fresh one.
-			std::vector<uint8_t> frame = std::move(body_);
-			body_.clear();
 			ownedMessageHandler_(std::move(frame));
 		} else if (messageHandler_) {
-			messageHandler_(body_);
+			messageHandler_(frame);
 		}
-		readHeader();
 	}
 
 	void onReadError(const std::error_code& ec)
@@ -370,10 +501,14 @@ private:
 		onTerminal(clean, ec.message());
 	}
 
-	void failAsync(const std::string& message)
+	// resetAsync fails the connection and drops what the system has yet to send,
+	// which it would otherwise hold on to for as long as the peer does not read.
+	void resetAsync(const std::string& message)
 	{
 		auto self = this->shared_from_this();
 		asio::post(strand_, [self, message]() {
+			asio::error_code ec;
+			Ops::lowest(self->stream_).set_option(asio::socket_base::linger(true, 0), ec);
 			self->onTerminal(false, message);
 		});
 	}
@@ -418,11 +553,14 @@ private:
 				self->closeLowestNow();
 			}
 		});
-		if (writeQueue_.empty()) {
-			finishCloseNow();
-		} else {
-			closePending_ = true; // onWrite finishes the close once flushed
+		closePending_ = true;
+		{
+			std::lock_guard<std::mutex> lock(writeMu_);
+			if (writeActive_) {
+				return; // writeNext finishes the close once everything is flushed
+			}
 		}
+		finishCloseNow();
 	}
 
 	void finishCloseNow()
@@ -447,12 +585,26 @@ private:
 	std::atomic<bool> closedLocally_{false};
 	std::atomic<size_t> queuedBytes_{0};
 
+	// Frames handed over by senders, and whether a write is under way or posted.
+	std::mutex writeMu_;
+	std::vector<std::vector<uint8_t>> outbox_;
+	bool writeActive_ = false;
+
 	// strand-only state
 	bool terminated_ = false;
 	bool closePending_ = false;
-	std::deque<Outgoing> writeQueue_;
-	uint8_t readHeader_[4] = {0, 0, 0, 0};
+	std::vector<std::vector<uint8_t>> writeQueue_; // taken from outbox_
+	size_t writePos_ = 0;                          // frames before it have been written
+	// The write under way: batchFrames_ frames from writePos_, as pieces of batch_
+	// (headers and small payloads) and payloads written in place.
+	std::vector<uint8_t> batch_;
+	std::vector<asio::const_buffer> pieces_;
+	size_t batchFrames_ = 0;
+	size_t batchBytes_ = 0;
+	std::vector<uint8_t> readBuffer_;
+	size_t buffered_ = 0; // bytes in readBuffer_ not yet delivered
 	std::vector<uint8_t> body_;
+	size_t bodyLen_ = 0; // declared length of the frame being read
 
 	uint32_t maxSendMessageSize_;
 	uint32_t maxRecvMessageSize_;
@@ -640,7 +792,7 @@ private:
 template <typename Future>
 inline bool waitForConnect(Future& future, std::chrono::steady_clock::time_point deadline)
 {
-	if (deadline == std::chrono::steady_clock::time_point::max()) {
+	if (deadline == (std::chrono::steady_clock::time_point::max)()) {
 		future.wait(); // no timeout; transport shutdown aborts the attempt
 		return true;
 	}

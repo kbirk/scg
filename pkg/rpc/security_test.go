@@ -59,7 +59,7 @@ func TestDeserializeContextRejectsOversizedCount(t *testing.T) {
 // cancellation / connection loss via Context().Done() instead of only on its
 // next Send.
 func TestServerStreamContextCancelledOnDie(t *testing.T) {
-	s := newServerStream(nil, context.Background(), 1, 2, 0)
+	s := newServerStream(nil, context.Background(), 0, 1, 2, 0, 0)
 
 	select {
 	case <-s.Context().Done():

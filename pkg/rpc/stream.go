@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/kbirk/scg/pkg/serialize"
 )
@@ -17,7 +18,13 @@ import (
 // control is a non-goal). Configurable via ClientConfig/ServerConfig.
 const defaultStreamRecvBufferSize = 1024
 
-// ErrStreamClosed is returned by Send once the stream has terminated.
+// defaultStreamRecvBufferBytes bounds the same queue in bytes, since a bound on
+// the number of messages alone allows for a great deal of memory when they are
+// large.
+const defaultStreamRecvBufferBytes = 64 << 20
+
+// ErrStreamClosed is returned by Send once the stream has terminated, and by a
+// server stream's Recv once its handler has returned.
 var ErrStreamClosed = errors.New("stream closed")
 
 // errStreamOverflow terminates a stream whose bounded receive buffer overflowed.
@@ -31,27 +38,39 @@ func streamRecvBufferSizeOrDefault(size int) int {
 	return size
 }
 
-// recvQueue is a stream's bounded inbound message queue. It grows lazily (a
-// stream that exchanges a handful of messages never allocates the full bound)
-// while keeping the overflow semantics of a channel with capacity `limit`:
-// deliver fails once `limit` messages are buffered. Buffered messages are always
-// returned before the terminal status.
-type recvQueue struct {
-	mu     sync.Mutex
-	items  []*serialize.Reader
-	head   int
-	limit  int
-	closed bool          // terminal status set (no further deliveries)
-	err    error         // terminal status (io.EOF or an error)
-	notify chan struct{} // capacity 1: "items may be available"
-	done   chan struct{} // closed when the terminal status is set
+// streamRecvBufferBytesOrDefault normalizes a configured buffer size in bytes.
+func streamRecvBufferBytesOrDefault(size int) int {
+	if size <= 0 {
+		return defaultStreamRecvBufferBytes
+	}
+	return size
 }
 
-func newRecvQueue(limit int) recvQueue {
+// recvQueue is a stream's bounded inbound message queue. It grows lazily (a
+// stream that exchanges a handful of messages never allocates the full bound).
+// Deliver fails once `limit` messages are buffered, or when a message would take
+// the bytes buffered past `limitBytes`; one message of any size is accepted when
+// the queue is empty. Buffered messages are always returned before the terminal
+// status.
+type recvQueue struct {
+	mu         sync.Mutex
+	items      []*serialize.Reader
+	head       int
+	bytes      int // unread bytes of the buffered messages
+	limit      int
+	limitBytes int
+	closed     bool          // terminal status set (no further deliveries)
+	err        error         // terminal status (io.EOF or an error)
+	notify     chan struct{} // capacity 1: "items may be available"
+	done       chan struct{} // closed when the terminal status is set
+}
+
+func newRecvQueue(limit int, limitBytes int) recvQueue {
 	return recvQueue{
-		limit:  streamRecvBufferSizeOrDefault(limit),
-		notify: make(chan struct{}, 1),
-		done:   make(chan struct{}),
+		limit:      streamRecvBufferSizeOrDefault(limit),
+		limitBytes: streamRecvBufferBytesOrDefault(limitBytes),
+		notify:     make(chan struct{}, 1),
+		done:       make(chan struct{}),
 	}
 }
 
@@ -70,10 +89,12 @@ func (q *recvQueue) push(r *serialize.Reader) (accepted bool, overflow bool) {
 		q.mu.Unlock()
 		return false, false
 	}
-	if len(q.items)-q.head >= q.limit {
+	size := r.RemainingBytes()
+	if n := len(q.items) - q.head; n >= q.limit || (n > 0 && size > q.limitBytes-q.bytes) {
 		q.mu.Unlock()
 		return false, true
 	}
+	q.bytes += size
 	if q.head > 0 && q.head >= len(q.items)/2 && len(q.items) == cap(q.items) {
 		// Compact before growing so a consumer that trails the producer does
 		// not grow the backing array without bound.
@@ -95,6 +116,7 @@ func (q *recvQueue) pop() (r *serialize.Reader, err error, ok bool) {
 	defer q.mu.Unlock()
 	if q.head < len(q.items) {
 		r = q.items[q.head]
+		q.bytes -= r.RemainingBytes() // unread since push
 		q.items[q.head] = nil
 		q.head++
 		if q.head == len(q.items) {
@@ -152,10 +174,20 @@ type streamServerStub interface {
 type connStreams struct {
 	mu      sync.Mutex
 	streams map[uint64]*ServerStream
+	// handlers counts the stream handlers still running. It can exceed
+	// len(streams): a stream the client cancelled is deregistered at once, while
+	// its handler runs until it notices.
+	handlers int
+	// closing counts the streams whose handler has returned but whose CLOSE is
+	// still being written; closed is signalled as each write ends.
+	closing int
+	closed  sync.Cond // on mu
 }
 
 func newConnStreams() *connStreams {
-	return &connStreams{streams: make(map[uint64]*ServerStream)}
+	c := &connStreams{streams: make(map[uint64]*ServerStream)}
+	c.closed.L = &c.mu
+	return c
 }
 
 func (c *connStreams) add(id uint64, s *ServerStream) {
@@ -171,17 +203,56 @@ func (c *connStreams) get(id uint64) *ServerStream {
 	return s
 }
 
-func (c *connStreams) remove(id uint64) {
+// remove deregisters s. It leaves the entry alone if the id now belongs to
+// another stream: a client may reuse the id of a stream it cancelled while that
+// stream's handler is still running.
+func (c *connStreams) remove(s *ServerStream) {
 	c.mu.Lock()
-	delete(c.streams, id)
+	if c.streams[s.streamID] == s {
+		delete(c.streams, s.streamID)
+	}
 	c.mu.Unlock()
 }
 
-func (c *connStreams) count() int {
+// startHandler reserves a slot for a stream handler, reporting false if max
+// (0 = unlimited) are already running. Each success is paired with handlerDone
+// and then closeSent.
+//
+// Streams still writing their CLOSE hold their slot too, so a client that has
+// stopped reading cannot pile them up. But the client may already have seen that
+// CLOSE and be reusing the slot, so rather than reject its stream, startHandler
+// waits for a write to end. That does not hold up the read loop (the caller) any
+// longer than rejecting would: the rejection has to wait its turn to write too.
+func (c *connStreams) startHandler(max int) bool {
 	c.mu.Lock()
-	n := len(c.streams)
+	defer c.mu.Unlock()
+	if max > 0 {
+		for c.handlers < max && c.handlers+c.closing >= max {
+			c.closed.Wait()
+		}
+		if c.handlers >= max {
+			return false
+		}
+	}
+	c.handlers++
+	return true
+}
+
+// handlerDone records that a stream's handler has returned and its CLOSE is
+// about to be written.
+func (c *connStreams) handlerDone() {
+	c.mu.Lock()
+	c.handlers--
+	c.closing++
 	c.mu.Unlock()
-	return n
+}
+
+// closeSent gives back the slot once the CLOSE has been written (or has failed).
+func (c *connStreams) closeSent() {
+	c.mu.Lock()
+	c.closing--
+	c.mu.Unlock()
+	c.closed.Signal()
 }
 
 func (c *connStreams) terminateAll(err error) {
@@ -199,12 +270,13 @@ func (c *connStreams) terminateAll(err error) {
 // Frame serialization
 // ----------------------------------------------------------------------------
 
-func serializeStreamOpen(ctx context.Context, streamID uint64, serviceID uint64, methodID uint64) []byte {
+func serializeStreamOpen(ctx context.Context, streamID uint64, serviceID uint64, methodID uint64, schema uint64) []byte {
+	wire := newWireContext(ctx, schema)
 	size := serialize.BitsToBytes(
 		BitSizePrefix() +
 			serialize.BitSizeUInt64(streamID) +
 			serialize.BitSizeUInt8(StreamFrameOpen) +
-			BitSizeContext(ctx) +
+			wire.bitSize() +
 			serialize.BitSizeUInt64(serviceID) +
 			serialize.BitSizeUInt64(methodID))
 
@@ -212,7 +284,7 @@ func serializeStreamOpen(ctx context.Context, streamID uint64, serviceID uint64,
 	SerializePrefix(writer, StreamPrefix)
 	serialize.SerializeUInt64(writer, streamID)
 	serialize.SerializeUInt8(writer, StreamFrameOpen)
-	SerializeContext(writer, ctx)
+	wire.serialize(writer)
 	serialize.SerializeUInt64(writer, serviceID)
 	serialize.SerializeUInt64(writer, methodID)
 	return writer.Bytes()
@@ -298,18 +370,19 @@ type ClientStream struct {
 	recv recvQueue
 
 	mu         sync.Mutex
-	dead       bool // whole stream is dead (Send fails)
-	sendClosed bool // local CloseSend has been issued
+	dead       bool        // whole stream is dead (Send fails)
+	sendClosed bool        // local CloseSend has been issued
+	stopWatch  func() bool // releases watchContext's hold on ctx
 }
 
-func newClientStream(client *Client, conn Connection, ctx context.Context, streamID uint64, serviceID uint64, bufferSize int) *ClientStream {
+func newClientStream(client *Client, conn Connection, ctx context.Context, streamID uint64, serviceID uint64, bufferSize int, bufferBytes int) *ClientStream {
 	return &ClientStream{
 		client:    client,
 		conn:      conn,
 		streamID:  streamID,
 		serviceID: serviceID,
 		ctx:       ctx,
-		recv:      newRecvQueue(bufferSize),
+		recv:      newRecvQueue(bufferSize, bufferBytes),
 	}
 }
 
@@ -318,12 +391,35 @@ func (s *ClientStream) Context() context.Context {
 	return s.ctx
 }
 
+// watchContext cancels the stream, here and on the server, when its context is
+// done, whether or not the caller is in Recv. The watch ends with the stream.
+func (s *ClientStream) watchContext() {
+	if s.ctx.Done() == nil {
+		return
+	}
+	stop := context.AfterFunc(s.ctx, func() { s.cancel(s.ctx.Err()) })
+	s.mu.Lock()
+	dead := s.dead
+	s.stopWatch = stop
+	s.mu.Unlock()
+	if dead {
+		stop() // the stream ended before the watch was in place
+	}
+}
+
+// endedLocked reports whether the stream is over: dead, or about to be because
+// its context is done. Caller holds s.mu.
+func (s *ClientStream) endedLocked() bool {
+	return s.dead || s.ctx.Err() != nil
+}
+
 // Send writes a message to the server. It is safe to call from any goroutine and
-// does not block on the peer. It returns an error once the stream is dead or
-// after CloseSend. A server half-close does not stop the client from sending.
+// does not block on the peer. It returns an error once the stream is dead (which
+// includes its context being done) or after CloseSend. A server half-close does
+// not stop the client from sending.
 func (s *ClientStream) Send(msg Message) error {
 	s.mu.Lock()
-	if s.dead {
+	if s.endedLocked() {
 		s.mu.Unlock()
 		return ErrStreamClosed
 	}
@@ -342,9 +438,8 @@ func (s *ClientStream) Send(msg Message) error {
 func (s *ClientStream) Recv() (*serialize.Reader, error) {
 	for {
 		if err := s.ctx.Err(); err != nil {
-			// Caller cancelled; tear the stream down and notify the server.
 			// Checked first so a fast producer cannot starve cancellation.
-			s.cancel(err)
+			// watchContext ends the stream and notifies the server.
 			return nil, err
 		}
 		if r, err, ok := s.recv.pop(); ok {
@@ -361,7 +456,8 @@ func (s *ClientStream) Recv() (*serialize.Reader, error) {
 // CloseSend signals that the client is done sending. It may still receive.
 func (s *ClientStream) CloseSend() error {
 	s.mu.Lock()
-	if s.sendClosed || s.dead {
+	if s.sendClosed || s.endedLocked() {
+		// In particular, a cancelled stream must not look finished to the server.
 		s.mu.Unlock()
 		return nil
 	}
@@ -389,25 +485,29 @@ func (s *ClientStream) closeRecv(err error) {
 }
 
 // die marks the whole stream dead: Send fails and a pending Recv unblocks with
-// err (unless the recv direction already ended cleanly). Idempotent.
-func (s *ClientStream) die(err error) {
+// err (unless the recv direction already ended cleanly). Idempotent; it reports
+// whether this call ended the stream.
+func (s *ClientStream) die(err error) bool {
 	s.mu.Lock()
+	ended := !s.dead
 	s.dead = true
+	stop := s.stopWatch
+	s.stopWatch = nil
 	s.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 	s.recv.close(err)
+	return ended
 }
 
 // cancel kills the stream locally and best-effort notifies the server.
 func (s *ClientStream) cancel(err error) {
-	s.mu.Lock()
-	already := s.dead
-	s.mu.Unlock()
-
-	s.die(err)
-	s.client.removeStream(s.streamID)
-	if !already {
-		_ = s.conn.Send(serializeStreamClose(s.streamID, StreamStatusError, "stream cancelled by client"), s.serviceID)
+	if !s.die(err) {
+		return // already over; the server knows, or the connection is gone
 	}
+	s.client.removeStream(s.streamID)
+	_ = s.conn.Send(serializeStreamClose(s.streamID, StreamStatusError, "stream cancelled by client"), s.serviceID)
 }
 
 // ----------------------------------------------------------------------------
@@ -427,7 +527,9 @@ type ServerStream struct {
 	dead bool // whole stream is dead (Send fails)
 }
 
-func newServerStream(conn Connection, ctx context.Context, streamID uint64, serviceID uint64, bufferSize int) *ServerStream {
+// newServerStream creates a stream whose OPEN allowed it the given time (0 = no
+// limit).
+func newServerStream(conn Connection, ctx context.Context, timeout time.Duration, streamID uint64, serviceID uint64, bufferSize int, bufferBytes int) *ServerStream {
 	// Wrap the OPEN context so the stream's death (client cancel / connection
 	// drop) cancels it. A push-only handler — one that only Sends and never
 	// Recvs (e.g. a chat presence pump fed by a broadcast channel) — would
@@ -435,14 +537,27 @@ func newServerStream(conn Connection, ctx context.Context, streamID uint64, serv
 	// select on Context().Done() instead. Metadata on the OPEN context (the
 	// authenticated identity) is preserved.
 	ctx, cancel := context.WithCancelCause(ctx)
-	return &ServerStream{
+	s := &ServerStream{
 		conn:      conn,
 		streamID:  streamID,
 		serviceID: serviceID,
 		ctx:       ctx,
 		cancel:    cancel,
-		recv:      newRecvQueue(bufferSize),
+		recv:      newRecvQueue(bufferSize, bufferBytes),
 	}
+	if timeout > 0 {
+		var stop context.CancelFunc
+		s.ctx, stop = context.WithTimeout(ctx, timeout)
+		// The client ends the stream at its deadline too, but its CLOSE may be
+		// lost with the connection.
+		context.AfterFunc(s.ctx, func() {
+			stop()
+			if errors.Is(s.ctx.Err(), context.DeadlineExceeded) {
+				s.die(context.DeadlineExceeded)
+			}
+		})
+	}
+	return s
 }
 
 // Context returns a context that carries the OPEN metadata (e.g. the
@@ -506,11 +621,15 @@ func (s *ServerStream) die(err error) {
 }
 
 // markDone marks the stream dead once its handler has returned so a goroutine
-// the handler leaked cannot keep sending frames after the terminal CLOSE.
+// the handler left running cannot keep sending frames after the terminal CLOSE,
+// and ends the recv direction so one parked in Recv returns ErrStreamClosed: the
+// stream is deregistered once the handler returns, so no later frame (half-close,
+// cancel) would ever reach it.
 func (s *ServerStream) markDone() {
 	s.mu.Lock()
 	s.dead = true
 	s.mu.Unlock()
+	s.recv.close(ErrStreamClosed)
 }
 
 // halfClose is called when the client signals it is done sending; the handler's

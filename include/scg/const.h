@@ -44,5 +44,20 @@ namespace rpc {
 	// Stream close statuses, carried in a CLOSE frame.
 	constexpr uint8_t STREAM_STATUS_OK = 0x00;
 	constexpr uint8_t STREAM_STATUS_ERROR = 0x01;
+
+	// Error codes identify rejections made by the server itself, so a client can
+	// tell them from errors returned by a handler: the request did not run. A
+	// unary error response carries its code in one byte after the message; a
+	// stream CLOSE carries it as the status. Clients that don't know the codes
+	// ignore the extra byte and treat any status other than OK as an error.
+	constexpr uint8_t ERROR_CODE_SERVER_SHUTTING_DOWN = 0x02;
+	constexpr uint8_t ERROR_CODE_SERVER_BUSY = 0x03;
+	constexpr uint8_t ERROR_CODE_SCHEMA_MISMATCH = 0x04;
+
+	// REQUEST_CANCELLED is the status of a CLOSE frame that names a unary request
+	// instead of a stream, telling the server that the caller no longer wants the
+	// answer. Requests and streams take their ids from one sequence, and servers
+	// that predate it ignore a CLOSE for a stream they don't know.
+	constexpr uint8_t REQUEST_CANCELLED = 0x05;
 }
 }
