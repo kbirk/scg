@@ -29,6 +29,7 @@
 #include "pingpong/pingpong.h"
 #include "basic/service.h"
 #include "chat_impl.h"
+#include "probe.h"
 
 // ============================================================================
 // Transport Factory Interface (similar to Go's TransportFactory)
@@ -1139,6 +1140,99 @@ inline void runContextTimeoutRecoveryTest(TestContext& ctx) {
 	client->disconnect();
 	ctx.stopServer();
 	printf("Context Timeout Recovery test passed\n");
+}
+
+// The handler of a call sees the call's deadline and learns when the client has
+// given up on it or gone away.
+inline void runCallEndReachesHandlerTest(TestContext& ctx) {
+	printf("Running Call End Reaches Handler test...\n");
+
+	ctx.startServerWithSetup([](scg::rpc::Server* s) {
+		s->addMiddleware(probeMiddleware);
+		pingpong::registerPingPongServer(s, std::make_shared<PingPongServerImpl>());
+	});
+	auto observer = ctx.createClient();
+	pingpong::PingPongClient observing(observer);
+	auto outcomeOf = [&](const std::string& name) {
+		int32_t outcome = PROBE_PENDING;
+		for (int i = 0; i < 150 && outcome == PROBE_PENDING; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			scg::context::Context c;
+			c.put("probe-result", name);
+			auto [res, err] = observing.ping(c, pingpong::PingRequest());
+			TEST_CHECK(err == nullptr);
+			outcome = res.pong.count;
+		}
+		return outcome;
+	};
+	auto suffix = "-" + scg::type::uuid::random().toString();
+
+	{
+		scg::context::Context c;
+		c.setDeadline(std::chrono::system_clock::now() + std::chrono::milliseconds(200));
+		c.put("probe", "deadline" + suffix);
+		TEST_CHECK(observing.ping(c, pingpong::PingRequest()).second != nullptr);
+		auto outcome = outcomeOf("deadline" + suffix);
+		TEST_CHECK(outcome == PROBE_DEADLINE);
+		TEST_MSG("outcome %d", int(outcome));
+	}
+	{
+		auto client = ctx.createClient();
+		std::thread caller([&]() {
+			scg::context::Context c;
+			c.put("probe", "disconnect" + suffix);
+			pingpong::PingPongClient pp(client);
+			TEST_CHECK(pp.ping(c, pingpong::PingRequest()).second != nullptr);
+		});
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		client->disconnect();
+		caller.join();
+		auto outcome = outcomeOf("disconnect" + suffix);
+		TEST_CHECK(outcome == PROBE_ENDED);
+		TEST_MSG("outcome %d", int(outcome));
+	}
+
+	observer->disconnect();
+	ctx.stopServer();
+	printf("Call End Reaches Handler test passed\n");
+}
+
+inline bool contains(const std::string& haystack, const std::string& needle) {
+	return haystack.find(needle) != std::string::npos;
+}
+
+// A client generated from other definitions of a method's messages is told so,
+// also by a server in the other language, and the connection stays usable.
+inline void runSchemaMismatchTest(TestContext& ctx) {
+	printf("Running Schema Mismatch test...\n");
+
+	ctx.startServerWithSetup([](scg::rpc::Server* s) {
+		pingpong::registerPingPongServer(s, std::make_shared<PingPongServerImpl>());
+		pingpong::registerChatServer(s, std::make_shared<ChatServerImpl>());
+	});
+	auto client = ctx.createClient();
+	pingpong::PingPongClient pp(client);
+
+	scg::context::Context c;
+	auto call = client->callWithSchema(c, pingpong::pingPongID, pingpong::pingPong_PingID, 1, pingpong::PingRequest());
+	TEST_CHECK(contains(call.second.message(), "schema mismatch") && contains(call.second.message(), "PingPong.Ping"));
+	TEST_MSG("%s", call.second.message().c_str());
+
+	auto [stream, err] = client->openStreamWithSchema(c, pingpong::chatID, pingpong::chat_ConnectID, 1);
+	TEST_CHECK(!err);
+	if (stream) {
+		scg::serialize::Reader reader({});
+		scg::error::Error ended;
+		TEST_CHECK(stream->recv(reader, ended) == scg::rpc::StreamRecvState::Closed);
+		TEST_CHECK(contains(ended.message(), "schema mismatch") && contains(ended.message(), "Chat.Connect"));
+		TEST_MSG("%s", ended.message().c_str());
+	}
+
+	TEST_CHECK(!pp.ping(c, pingpong::PingRequest()).second);
+
+	client->disconnect();
+	ctx.stopServer();
+	printf("Schema Mismatch test passed\n");
 }
 
 // Test multiple clients
@@ -2469,10 +2563,6 @@ inline int currentFdCount() {
 #endif
 }
 
-inline bool contains(const std::string& haystack, const std::string& needle) {
-	return haystack.find(needle) != std::string::npos;
-}
-
 // Server shutdown must close live connections (in-flight calls fail fast with
 // a connection error instead of hanging), wait for in-flight handlers, and leave
 // later calls failing fast too — before and after the Server is destroyed.
@@ -3586,6 +3676,18 @@ inline void runTestSuite(const TestSuiteConfig& config) {
 		printf("\n=== Running Sequential Requests Test ===\n");
 		TestContext ctx(config.factory, id++, config.maxRetries, config.useExternalServer);
 		runSequentialRequestsTest(ctx);
+	}
+
+	{
+		printf("\n=== Running Call End Reaches Handler Test ===\n");
+		TestContext ctx(config.factory, id++, config.maxRetries, config.useExternalServer);
+		runCallEndReachesHandlerTest(ctx);
+	}
+
+	{
+		printf("\n=== Running Schema Mismatch Test ===\n");
+		TestContext ctx(config.factory, id++, config.maxRetries, config.useExternalServer);
+		runSchemaMismatchTest(ctx);
 	}
 
 	printf("\n=== All Tests Completed ===\n");

@@ -2229,6 +2229,9 @@ public:
 		}
 		switch (methodID) {
 		case benchmarkServiceServer_CallID:
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "BenchmarkService.Call", 0xa80b2cde02c902ecULL)) {
+				return scg::rpc::respondWithError(requestID, mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			return handleCall(ctx, middleware, requestID, reader);
 		default:
 			return scg::rpc::respondWithError(requestID, scg::error::Error("Unrecognized method ID: " + std::to_string(methodID)));
@@ -2236,8 +2239,8 @@ public:
 	}
 
 	scg::error::Error handleStreamWrapper(const scg::context::Context& ctx, std::shared_ptr<scg::rpc::ServerStream> stream, uint64_t methodID) {
-		(void)ctx;
 		// no streaming methods
+		(void)ctx;
 		(void)stream;
 		return scg::error::Error("Unrecognized stream method ID: " + std::to_string(methodID));
 	}
@@ -2311,7 +2314,7 @@ public:
 			if (!typedReq) {
 				return std::make_pair(nullptr, scg::error::Error("Invalid request type"));
 			}
-			auto [reader, err] = client_->call(ctx, benchmarkServiceID, benchmarkService_CallID, *typedReq);
+			auto [reader, err] = client_->callWithSchema(ctx, benchmarkServiceID, benchmarkService_CallID, 0xa80b2cde02c902ecULL, *typedReq);
 			if (err) {
 				return std::make_pair(nullptr, err);
 			}

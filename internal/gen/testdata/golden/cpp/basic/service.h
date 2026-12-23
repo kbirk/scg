@@ -609,6 +609,9 @@ public:
 		}
 		switch (methodID) {
 		case testerAServer_TestID:
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "TesterA.Test", 0xa28b7cdfde7a5784ULL)) {
+				return scg::rpc::respondWithError(requestID, mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			return handleTest(ctx, middleware, requestID, reader);
 		default:
 			return scg::rpc::respondWithError(requestID, scg::error::Error("Unrecognized method ID: " + std::to_string(methodID)));
@@ -616,8 +619,8 @@ public:
 	}
 
 	scg::error::Error handleStreamWrapper(const scg::context::Context& ctx, std::shared_ptr<scg::rpc::ServerStream> stream, uint64_t methodID) {
-		(void)ctx;
 		// no streaming methods
+		(void)ctx;
 		(void)stream;
 		return scg::error::Error("Unrecognized stream method ID: " + std::to_string(methodID));
 	}
@@ -702,6 +705,9 @@ public:
 		}
 		switch (methodID) {
 		case testerBServer_TestID:
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "TesterB.Test", 0x11175c96d41796f8ULL)) {
+				return scg::rpc::respondWithError(requestID, mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			return handleTest(ctx, middleware, requestID, reader);
 		default:
 			return scg::rpc::respondWithError(requestID, scg::error::Error("Unrecognized method ID: " + std::to_string(methodID)));
@@ -709,8 +715,8 @@ public:
 	}
 
 	scg::error::Error handleStreamWrapper(const scg::context::Context& ctx, std::shared_ptr<scg::rpc::ServerStream> stream, uint64_t methodID) {
-		(void)ctx;
 		// no streaming methods
+		(void)ctx;
 		(void)stream;
 		return scg::error::Error("Unrecognized stream method ID: " + std::to_string(methodID));
 	}
@@ -784,7 +790,7 @@ public:
 			if (!typedReq) {
 				return std::make_pair(nullptr, scg::error::Error("Invalid request type"));
 			}
-			auto [reader, err] = client_->call(ctx, testerAID, testerA_TestID, *typedReq);
+			auto [reader, err] = client_->callWithSchema(ctx, testerAID, testerA_TestID, 0xa28b7cdfde7a5784ULL, *typedReq);
 			if (err) {
 				return std::make_pair(nullptr, err);
 			}
@@ -872,7 +878,7 @@ public:
 			if (!typedReq) {
 				return std::make_pair(nullptr, scg::error::Error("Invalid request type"));
 			}
-			auto [reader, err] = client_->call(ctx, testerBID, testerB_TestID, *typedReq);
+			auto [reader, err] = client_->callWithSchema(ctx, testerBID, testerB_TestID, 0x11175c96d41796f8ULL, *typedReq);
 			if (err) {
 				return std::make_pair(nullptr, err);
 			}

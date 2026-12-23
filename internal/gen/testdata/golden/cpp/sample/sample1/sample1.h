@@ -88,6 +88,9 @@ public:
 		}
 		switch (methodID) {
 		case somethingElseServer_AuthenticateAgainID:
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "SomethingElse.AuthenticateAgain", 0xd91f9cc13b672af8ULL)) {
+				return scg::rpc::respondWithError(requestID, mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			return handleAuthenticateAgain(ctx, middleware, requestID, reader);
 		default:
 			return scg::rpc::respondWithError(requestID, scg::error::Error("Unrecognized method ID: " + std::to_string(methodID)));
@@ -95,8 +98,8 @@ public:
 	}
 
 	scg::error::Error handleStreamWrapper(const scg::context::Context& ctx, std::shared_ptr<scg::rpc::ServerStream> stream, uint64_t methodID) {
-		(void)ctx;
 		// no streaming methods
+		(void)ctx;
 		(void)stream;
 		return scg::error::Error("Unrecognized stream method ID: " + std::to_string(methodID));
 	}
@@ -170,7 +173,7 @@ public:
 			if (!typedReq) {
 				return std::make_pair(nullptr, scg::error::Error("Invalid request type"));
 			}
-			auto [reader, err] = client_->call(ctx, somethingElseID, somethingElse_AuthenticateAgainID, *typedReq);
+			auto [reader, err] = client_->callWithSchema(ctx, somethingElseID, somethingElse_AuthenticateAgainID, 0xd91f9cc13b672af8ULL, *typedReq);
 			if (err) {
 				return std::make_pair(nullptr, err);
 			}

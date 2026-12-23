@@ -1676,6 +1676,9 @@ func (s *benchmarkService_Stub) HandleWrapper(ctx context.Context, middleware []
 
 	switch methodID {
 	case benchmarkServiceServer_CallID:
+		if err := rpc.CheckSchema(ctx, "BenchmarkService.Call", 0xa80b2cde02c902ec); err != nil {
+			return rpc.RespondWithError(requestID, err)
+		}
 		return s.handleCall(ctx, middleware, requestID, reader)
 	default:
 		return rpc.RespondWithError(requestID, fmt.Errorf("unrecognized methodID %d", methodID))
@@ -1712,7 +1715,7 @@ func NewBenchmarkServiceClient(client *rpc.Client) *BenchmarkServiceClient {
 func (c *BenchmarkServiceClient) Call(ctx context.Context, req *Request) (*Response, error) {
 
 	handler := func(ctx context.Context, req rpc.Message) (rpc.Message, error) {
-		reader, err := c.client.Call(ctx, benchmarkServiceServerID, benchmarkServiceServer_CallID, req)
+		reader, err := c.client.CallWithSchema(ctx, benchmarkServiceServerID, benchmarkServiceServer_CallID, 0xa80b2cde02c902ec, req)
 		if err != nil {
 			return nil, err
 		}

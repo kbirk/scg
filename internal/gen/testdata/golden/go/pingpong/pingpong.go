@@ -946,8 +946,14 @@ func (s *chat_Stub) HandleWrapper(ctx context.Context, middleware []rpc.Middlewa
 func (s *chat_Stub) HandleStreamWrapper(ctx context.Context, stream *rpc.ServerStream, methodID uint64) error {
 	switch methodID {
 	case chatServer_ConnectID:
+		if err := rpc.CheckSchema(stream.Context(), "Chat.Connect", 0x4922b46d3b99d728); err != nil {
+			return err
+		}
 		return s.impl.Connect(&Chat_ConnectStreamServer{stream: stream})
 	case chatServer_SubscribeID:
+		if err := rpc.CheckSchema(stream.Context(), "Chat.Subscribe", 0x9efb18da3b8938a3); err != nil {
+			return err
+		}
 		reader, err := stream.Recv()
 		if err != nil {
 			return err
@@ -958,6 +964,9 @@ func (s *chat_Stub) HandleStreamWrapper(ctx context.Context, stream *rpc.ServerS
 		}
 		return s.impl.Subscribe(req, &Chat_SubscribeStreamServer{stream: stream})
 	case chatServer_UploadID:
+		if err := rpc.CheckSchema(stream.Context(), "Chat.Upload", 0x17e408ee4b1725d4); err != nil {
+			return err
+		}
 		resp, err := s.impl.Upload(&Chat_UploadStreamServer{stream: stream})
 		if err != nil {
 			return err
@@ -1084,6 +1093,9 @@ func (s *pingPong_Stub) HandleWrapper(ctx context.Context, middleware []rpc.Midd
 
 	switch methodID {
 	case pingPongServer_PingID:
+		if err := rpc.CheckSchema(ctx, "PingPong.Ping", 0x97a911d1e7131404); err != nil {
+			return rpc.RespondWithError(requestID, err)
+		}
 		return s.handlePing(ctx, middleware, requestID, reader)
 	default:
 		return rpc.RespondWithError(requestID, fmt.Errorf("unrecognized methodID %d", methodID))
@@ -1150,7 +1162,7 @@ func (s *Chat_ConnectStreamClient) Context() context.Context {
 }
 
 func (c *ChatClient) Connect(ctx context.Context) (*Chat_ConnectStreamClient, error) {
-	stream, err := c.client.OpenStream(ctx, chatServerID, chatServer_ConnectID)
+	stream, err := c.client.OpenStreamWithSchema(ctx, chatServerID, chatServer_ConnectID, 0x4922b46d3b99d728)
 	if err != nil {
 		return nil, err
 	}
@@ -1181,7 +1193,7 @@ func (s *Chat_SubscribeStreamClient) Context() context.Context {
 }
 
 func (c *ChatClient) Subscribe(ctx context.Context, req *SubscribeRequest) (*Chat_SubscribeStreamClient, error) {
-	stream, err := c.client.OpenStream(ctx, chatServerID, chatServer_SubscribeID)
+	stream, err := c.client.OpenStreamWithSchema(ctx, chatServerID, chatServer_SubscribeID, 0x9efb18da3b8938a3)
 	if err != nil {
 		return nil, err
 	}
@@ -1226,7 +1238,7 @@ func (s *Chat_UploadStreamClient) Context() context.Context {
 }
 
 func (c *ChatClient) Upload(ctx context.Context) (*Chat_UploadStreamClient, error) {
-	stream, err := c.client.OpenStream(ctx, chatServerID, chatServer_UploadID)
+	stream, err := c.client.OpenStreamWithSchema(ctx, chatServerID, chatServer_UploadID, 0x17e408ee4b1725d4)
 	if err != nil {
 		return nil, err
 	}
@@ -1256,7 +1268,7 @@ func NewPingPongClient(client *rpc.Client) *PingPongClient {
 func (c *PingPongClient) Ping(ctx context.Context, req *PingRequest) (*PongResponse, error) {
 
 	handler := func(ctx context.Context, req rpc.Message) (rpc.Message, error) {
-		reader, err := c.client.Call(ctx, pingPongServerID, pingPongServer_PingID, req)
+		reader, err := c.client.CallWithSchema(ctx, pingPongServerID, pingPongServer_PingID, 0x97a911d1e7131404, req)
 		if err != nil {
 			return nil, err
 		}

@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kbirk/scg/internal/util"
 	"github.com/kbirk/scg/pkg/rpc"
+	"github.com/kbirk/scg/test/go/chat"
 	"github.com/kbirk/scg/test/scg/generated/pingpong"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -256,5 +258,106 @@ func runUnaryContextCancelledOnDisconnectTest(t *testing.T, factory TransportFac
 	case <-cancelled:
 	case <-time.After(3 * time.Second):
 		t.Fatal("handler context was not cancelled after the client disconnected")
+	}
+}
+
+// runSchemaMismatchTest: a client generated from other definitions of a method's
+// messages is told so, also by a server in the other language, and the connection
+// stays usable.
+func runSchemaMismatchTest(t *testing.T, factory TransportFactory, id int, useExternalServer bool) {
+	if !useExternalServer {
+		server := newStreamingServer(t, factory, id)
+		defer server.Shutdown(context.Background())
+		waitForServer(t, factory, id)
+	}
+	c := rpc.NewClient(rpc.ClientConfig{Transport: factory.CreateClientTransport(id)})
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const wrong = 1
+	_, err := c.CallWithSchema(ctx, util.HashStringToUInt64("pingpong.PingPong"), util.HashStringToUInt64("pingpong.PingPong/Ping"), wrong, &pingpong.PingRequest{})
+	require.ErrorIs(t, err, rpc.ErrSchemaMismatch)
+	require.ErrorContains(t, err, "PingPong.Ping")
+
+	stream, err := c.OpenStreamWithSchema(ctx, util.HashStringToUInt64("pingpong.Chat"), util.HashStringToUInt64("pingpong.Chat/Connect"), wrong)
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, rpc.ErrSchemaMismatch)
+	require.ErrorContains(t, err, "Chat.Connect")
+
+	_, err = pingpong.NewPingPongClient(c).Ping(ctx, &pingpong.PingRequest{})
+	require.NoError(t, err)
+}
+
+// runCallEndReachesHandlerTest: the handler of a call sees the call's deadline,
+// and its context ends when the client stops waiting for whichever reason.
+func runCallEndReachesHandlerTest(t *testing.T, factory TransportFactory, id int, useExternalServer bool) {
+	if !useExternalServer {
+		server := newStreamingServer(t, factory, id, chat.ProbeMiddleware)
+		defer server.Shutdown(context.Background())
+		waitForServer(t, factory, id)
+	}
+	newClient := func() (*rpc.Client, *pingpong.PingPongClient) {
+		c := rpc.NewClient(rpc.ClientConfig{Transport: factory.CreateClientTransport(id)})
+		return c, pingpong.NewPingPongClient(c)
+	}
+	observer, observing := newClient()
+	defer observer.Close()
+
+	for _, tc := range []struct {
+		name    string
+		end     func(cancel context.CancelFunc, client *rpc.Client)
+		timeout time.Duration
+		err     error // nil: any
+		want    int32
+	}{
+		{"deadline", func(context.CancelFunc, *rpc.Client) {}, 200 * time.Millisecond, context.DeadlineExceeded, chat.ProbeDeadline},
+		{"cancel", func(cancel context.CancelFunc, _ *rpc.Client) { cancel() }, 0, context.Canceled, chat.ProbeEnded},
+		{"cancel before deadline", func(cancel context.CancelFunc, _ *rpc.Client) { cancel() }, 4 * time.Second, context.Canceled, chat.ProbeDeadline},
+		{"disconnect", func(_ context.CancelFunc, client *rpc.Client) { client.Close() }, 0, nil, chat.ProbeEnded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, pp := newClient()
+			defer client.Close()
+			name := fmt.Sprintf("%s-%d", tc.name, time.Now().UnixNano())
+			md := rpc.NewMetadata()
+			md.PutString("probe", name)
+			ctx, cancel := context.WithCancel(rpc.NewContextWithMetadata(context.Background(), md))
+			defer cancel()
+			if tc.timeout > 0 {
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(ctx, tc.timeout)
+				defer stop()
+			}
+			ended := make(chan error, 1)
+			go func() {
+				_, err := pp.Ping(ctx, &pingpong.PingRequest{})
+				ended <- err
+			}()
+			time.Sleep(150 * time.Millisecond)
+			tc.end(cancel, client)
+			select {
+			case err := <-ended:
+				require.Error(t, err)
+				if tc.err != nil {
+					require.ErrorIs(t, err, tc.err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the call did not return")
+			}
+
+			ask := rpc.NewMetadata()
+			ask.PutString("probe-result", name)
+			outcome := chat.ProbePending
+			require.Eventually(t, func() bool {
+				resp, err := observing.Ping(rpc.NewContextWithMetadata(context.Background(), ask), &pingpong.PingRequest{})
+				if err == nil {
+					outcome = resp.Pong.Count
+				}
+				return err == nil && outcome != chat.ProbePending
+			}, 2*time.Second, 20*time.Millisecond)
+			require.Equal(t, tc.want, outcome)
+		})
 	}
 }

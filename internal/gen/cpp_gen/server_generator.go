@@ -16,6 +16,7 @@ type ServerMethodArgs struct {
 	MethodID                 uint64
 	MethodRequestStructName  string
 	MethodResponseStructName string
+	Schema                   string // fingerprint of the messages, as a literal
 }
 
 type ServerStreamMethodArgs struct {
@@ -27,6 +28,7 @@ type ServerStreamMethodArgs struct {
 	StreamTypeName       string
 	ReqStructName        string // request (argument) message — server receives
 	RespStructName       string // response (return) message — server sends
+	Schema               string // fingerprint of the messages, as a literal
 }
 
 type ServerArgs struct {
@@ -162,6 +164,9 @@ public:
 {{- if .ServerMethods}}
 		switch (methodID) { {{- range .ServerMethods}}
 		case {{.MethodIDVarName}}:
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "{{$.ServiceName}}.{{.MethodNamePascalCase}}", {{.Schema}})) {
+				return scg::rpc::respondWithError(requestID, mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			return handle{{.MethodNamePascalCase}}(ctx, middleware, requestID, reader);{{end}}
 		default:
 			return scg::rpc::respondWithError(requestID, scg::error::Error("Unrecognized method ID: " + std::to_string(methodID)));
@@ -175,10 +180,12 @@ public:
 	}
 
 	scg::error::Error handleStreamWrapper(const scg::context::Context& ctx, std::shared_ptr<scg::rpc::ServerStream> stream, uint64_t methodID) {
-		(void)ctx;
 {{- if .ServerStreamMethods}}
 		switch (methodID) { {{- range .ServerStreamMethods}}
 		case {{.MethodIDVarName}}: {
+			if (auto mismatch = scg::rpc::checkSchema(ctx, "{{$.ServiceName}}.{{.MethodNamePascalCase}}", {{.Schema}})) {
+				return stream->reject(mismatch, scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+			}
 			{{if eq .Kind "bidi"}}return impl_->{{.MethodNameCamelCase}}(std::make_shared<{{.StreamTypeName}}>(stream));{{else if eq .Kind "server"}}scg::serialize::Reader reader({});
 			scg::error::Error recvErr;
 			auto state = stream->recv(reader, recvErr);
@@ -201,6 +208,7 @@ public:
 		}
 {{- else}}
 		// no streaming methods
+		(void)ctx;
 		(void)stream;
 		return scg::error::Error("Unrecognized stream method ID: " + std::to_string(methodID));
 {{- end}}
@@ -237,6 +245,12 @@ func serverServiceIDVarName(serviceName string) string {
 
 func serverMethodIDVarName(serviceName string, methodName string) string {
 	return fmt.Sprintf("%sServer_%sID", util.EnsureCamelCase(serviceName), util.EnsurePascalCase(methodName))
+}
+
+// schemaLiteral returns the fingerprint of a method's messages as it appears in
+// generated code.
+func schemaLiteral(method *parse.ServiceMethodDefinition) string {
+	return fmt.Sprintf("0x%016xULL", method.Schema)
 }
 
 func getServerStubClassName(serviceName string) string {
@@ -290,6 +304,7 @@ func generateServerCppCode(pkg *parse.Package, svc *parse.ServiceDefinition) (st
 				StreamTypeName:       streamServerTypeName(svc.Name, name),
 				ReqStructName:        methodArgType,
 				RespStructName:       methodRetType,
+				Schema:               schemaLiteral(method),
 			})
 			continue
 		}
@@ -301,6 +316,7 @@ func generateServerCppCode(pkg *parse.Package, svc *parse.ServiceDefinition) (st
 			MethodID:                 methodID,
 			MethodRequestStructName:  methodArgType,
 			MethodResponseStructName: methodRetType,
+			Schema:                   schemaLiteral(method),
 		})
 	}
 

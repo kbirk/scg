@@ -247,6 +247,14 @@ func RunTestSuite(t *testing.T, config TestSuiteConfig) {
 		runSequentialRequestsTest(t, config.Factory, port, config.UseExternalServer)
 	})
 
+	t.Run("CallEndReachesHandler", func(t *testing.T) {
+		runCallEndReachesHandlerTest(t, config.Factory, port, config.UseExternalServer)
+	})
+
+	t.Run("SchemaMismatch", func(t *testing.T) {
+		runSchemaMismatchTest(t, config.Factory, port, config.UseExternalServer)
+	})
+
 	// Regression tests for server/client lifecycle fixes (need server control).
 	if !config.UseExternalServer {
 		t.Run("UnknownService", func(t *testing.T) {
@@ -372,6 +380,7 @@ func runPingPongConcurrentTest(t *testing.T, factory TransportFactory, id int, u
 	for i := 0; i < numGoRoutines; i++ {
 		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			count := int32(0)
 			for j := 0; j < numIterations; j++ {
 				resp, err := c.Ping(context.Background(), &pingpong.PingRequest{
@@ -386,7 +395,6 @@ func runPingPongConcurrentTest(t *testing.T, factory TransportFactory, id int, u
 
 				time.Sleep(50 * time.Millisecond)
 			}
-			wg.Done()
 		}()
 	}
 

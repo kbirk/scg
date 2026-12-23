@@ -398,6 +398,225 @@ void test_stream_context_ends_with_stream() {
 }
 
 // ============================================================================
+// Schema fingerprints
+// ============================================================================
+
+namespace {
+
+constexpr uint64_t PING_SCHEMA = 0x97a911d1e7131404ULL;    // as generated, see checkSchema in pingpong.h
+constexpr uint64_t CONNECT_SCHEMA = 0x4922b46d3b99d728ULL; // likewise
+
+std::vector<uint8_t> pingRequestWithSchema(uint64_t requestID, uint64_t schema) {
+	auto ctx = named("x").forSending(false, schema);
+	scg::serialize::Writer w(64);
+	w.write(scg::rpc::REQUEST_PREFIX);
+	w.write(ctx);
+	w.write(requestID);
+	w.write(pingpong::pingPongServerID);
+	w.write(pingpong::pingPongServer_PingID);
+	w.write(pingpong::PingRequest());
+	return w.bytes();
+}
+
+std::vector<uint8_t> openWithSchema(uint64_t streamID, uint64_t schema) {
+	return scg::rpc::serializeStreamOpen(scg::context::Context().forSending(false, schema), streamID, pingpong::chatServerID, pingpong::chatServer_ConnectID);
+}
+
+// EncodingHook is a message without content that runs a function when encoded.
+struct EncodingHook {
+	std::function<void()> hook;
+
+	friend uint32_t bit_size(const EncodingHook&) { return 0; }
+	template <typename WriterType>
+	friend void serialize(WriterType&, const EncodingHook& msg) { msg.hook(); }
+};
+
+struct StreamEnd {
+	uint64_t streamID = 0;
+	uint8_t status = 0xff;
+	std::string message;
+};
+
+StreamEnd parseClose(const std::vector<uint8_t>& frame) {
+	StreamEnd end;
+	scg::serialize::ReaderView r(frame);
+	std::array<uint8_t, 16> prefix;
+	uint8_t kind = 0;
+	TEST_CHECK(!r.read(prefix) && prefix == scg::rpc::STREAM_PREFIX);
+	TEST_CHECK(!r.read(end.streamID) && !r.read(kind) && kind == scg::rpc::STREAM_FRAME_CLOSE);
+	TEST_CHECK(!r.read(end.status) && !r.read(end.message));
+	return end;
+}
+
+} // namespace
+
+// Pins the wire format of a fingerprint, which the Go runtime shares.
+void test_schema_encoding() {
+	TEST_CHECK(std::string(scg::context::SCHEMA_KEY) == "scg-schema");
+	TEST_CHECK(scg::rpc::ERROR_CODE_SCHEMA_MISMATCH == 4);
+
+	using Bytes = std::vector<uint8_t>;
+	auto received = [](const Bytes& value) {
+		scg::context::Context ctx = named("kept");
+		ctx.put("scg-schema", value);
+		auto out = decode(encode(ctx));
+		Bytes raw;
+		TEST_CHECK(nameOf(out) == "kept");
+		TEST_CHECK(out.get(raw, "scg-schema") != nullptr); // not visible to the service
+		return out.schema();
+	};
+	TEST_CHECK(received({8, 7, 6, 5, 4, 3, 2, 1}) == 0x0102030405060708ULL);
+	for (const auto& bad : {Bytes{}, Bytes(7, 1), Bytes(9, 1)}) {
+		TEST_CHECK(received(bad) == 0);
+	}
+
+	// The reserved key is only sent on behalf of the runtime, and one received is
+	// not passed on with a handler's own calls.
+	auto ctx = named("x");
+	TEST_CHECK(decode(encode(ctx.forSending(true, 5))).schema() == 5);
+	TEST_CHECK(encode(decode(encode(ctx.forSending(true, 5))).forSending(true, 0)) == encode(ctx));
+	ctx.put("scg-schema", Bytes(8, 1));
+	TEST_CHECK(encode(ctx.forSending(true, 0)) == encode(named("x")));
+}
+
+// A server answers a call from a client generated from other definitions with an
+// error of its own, and does not run the handler.
+void test_schema_mismatch_is_rejected() {
+	for (bool allow : {false, true}) {
+		std::atomic<int> pings{0};
+		auto chat = std::make_shared<HookedChat>([](int, HookedChat::Stream) { return scg::error::Error(); });
+		FakeServer fake([&](scg::rpc::Server* s) {
+			pingService([&](const scg::context::Context&) { pings++; })(s);
+			pingpong::registerChatServer(s, chat);
+		}, [&](scg::rpc::ServerConfig& cfg) { cfg.allowSchemaMismatch = allow; });
+		size_t frames = 0;
+		auto reply = [&](const std::vector<uint8_t>& frame) {
+			fake.conn->deliver(frame);
+			frames++;
+			TEST_ASSERT(waitFor([&]() { return fake.conn->sent().size() == frames; }, 3000));
+			return fake.conn->sent().back();
+		};
+
+		auto ping = parseReply(reply(pingRequestWithSchema(1, PING_SCHEMA + 1)));
+		auto close = parseClose(reply(openWithSchema(2, CONNECT_SCHEMA + 1)));
+		TEST_CHECK(ping.requestID == 1 && close.streamID == 2);
+		if (allow) {
+			TEST_CHECK(ping.type == scg::rpc::MESSAGE_RESPONSE);
+			TEST_CHECK(close.status == scg::rpc::STREAM_STATUS_OK);
+			TEST_CHECK(pings == 1 && chat->started == 1);
+			continue;
+		}
+		TEST_CHECK(ping.code == scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+		TEST_CHECK(contains(ping.message, "schema mismatch") && contains(ping.message, "PingPong.Ping"));
+		TEST_MSG("%s", ping.message.c_str());
+		TEST_CHECK(close.status == scg::rpc::ERROR_CODE_SCHEMA_MISMATCH);
+		TEST_CHECK(contains(close.message, "schema mismatch") && contains(close.message, "Chat.Connect"));
+		TEST_MSG("%s", close.message.c_str());
+		TEST_CHECK(pings == 0 && chat->started == 0);
+
+		// The connection still serves callers that agree, and those that predate
+		// fingerprints.
+		int served = 0;
+		for (uint64_t schema : {PING_SCHEMA, uint64_t(0)}) {
+			TEST_CHECK(parseReply(reply(pingRequestWithSchema(3, schema))).type == scg::rpc::MESSAGE_RESPONSE);
+			TEST_CHECK(pings == ++served);
+		}
+		served = 0;
+		for (uint64_t schema : {CONNECT_SCHEMA, uint64_t(0)}) {
+			TEST_CHECK(parseClose(reply(openWithSchema(4 + served, schema))).status == scg::rpc::STREAM_STATUS_OK);
+			TEST_CHECK(chat->started == ++served);
+		}
+	}
+}
+
+// A handler's own error does not end a stream with a status that has a meaning of
+// its own.
+void test_stream_handler_error_has_plain_status() {
+	auto chat = std::make_shared<HookedChat>([](int, HookedChat::Stream) { return scg::error::Error("schema mismatch: elsewhere"); });
+	FakeServer fake([&](scg::rpc::Server* s) { pingpong::registerChatServer(s, chat); });
+	fake.conn->deliver(openWithSchema(1, CONNECT_SCHEMA));
+	TEST_ASSERT(waitFor([&]() { return fake.conn->sent().size() == 1; }, 3000));
+	auto close = parseClose(fake.conn->sent()[0]);
+	TEST_CHECK(close.status == scg::rpc::STREAM_STATUS_ERROR && close.message == "schema mismatch: elsewhere");
+}
+
+// A generated client sends a method's fingerprint until the server has answered a
+// call that carried it, and again on a new connection.
+void test_client_sends_schema_until_accepted() {
+	auto transport = std::make_shared<FakeClientTransport>();
+	scg::rpc::ClientConfig cfg;
+	cfg.transport = transport;
+	auto client = std::make_shared<scg::rpc::Client>(cfg);
+	pingpong::PingPongClient pp(client);
+
+	// The scripted server answers each request at once, with an error if set.
+	std::string failure;
+	std::vector<uint64_t> schemas;
+	transport->conn->onSend = [&]() {
+		auto frame = transport->conn->sent().back();
+		scg::serialize::ReaderView r(frame);
+		std::array<uint8_t, 16> prefix;
+		TEST_CHECK(!r.read(prefix));
+		uint64_t id = 0;
+		uint8_t kind = 0;
+		if (prefix == scg::rpc::STREAM_PREFIX) {
+			TEST_CHECK(!r.read(id) && !r.read(kind));
+			if (kind != scg::rpc::STREAM_FRAME_OPEN) {
+				return;
+			}
+		}
+		scg::context::Context ctx;
+		TEST_CHECK(!r.read(ctx));
+		schemas.push_back(ctx.schema());
+		if (prefix == scg::rpc::REQUEST_PREFIX) {
+			TEST_CHECK(!r.read(id));
+			transport->conn->deliver(failure.empty()
+				? scg::rpc::respondWithMessage(id, pingpong::PongResponse())
+				: scg::rpc::respondWithError(id, scg::error::Error(failure)));
+		}
+	};
+	auto ping = [&]() {
+		scg::context::Context ctx;
+		return pp.ping(ctx, pingpong::PingRequest()).second.message();
+	};
+
+	failure = "failed";
+	TEST_CHECK(ping() == "failed" && ping() == "failed");
+	TEST_CHECK((schemas == std::vector<uint64_t>{PING_SCHEMA, PING_SCHEMA})); // an error does not show that it was accepted
+	failure.clear();
+	TEST_CHECK(ping().empty() && ping().empty() && ping().empty());
+	TEST_CHECK((std::vector<uint64_t>(schemas.begin() + 2, schemas.end()) == std::vector<uint64_t>{PING_SCHEMA, 0, 0}));
+
+	// Each method has its own, and a stream always carries it.
+	schemas.clear();
+	TEST_CHECK(!client->callWithSchema(scg::context::Context(), pingpong::pingPongID, 12345, 7, pingpong::PingRequest()).second);
+	TEST_CHECK(!client->call(scg::context::Context(), pingpong::pingPongID, 12346, pingpong::PingRequest()).second);
+	pingpong::ChatClient chat(client);
+	TEST_CHECK(!chat.connect(scg::context::Context()).second);
+	TEST_CHECK(!chat.connect(scg::context::Context()).second);
+	TEST_CHECK((schemas == std::vector<uint64_t>{7, 0, CONNECT_SCHEMA, CONNECT_SCHEMA}));
+
+	// A new connection may lead to another server.
+	schemas.clear();
+	client->disconnect();
+	TEST_CHECK(ping().empty() && ping().empty());
+	TEST_CHECK((schemas == std::vector<uint64_t>{PING_SCHEMA, 0}));
+
+	// Also when the connection is replaced while a request is being encoded.
+	schemas.clear();
+	int encoded = 0;
+	EncodingHook reconnecting{[&]() {
+		if (++encoded == 1) {
+			client->disconnect();
+		}
+	}};
+	TEST_CHECK(!client->callWithSchema(scg::context::Context(), pingpong::pingPongID, pingpong::pingPong_PingID, PING_SCHEMA, reconnecting).second);
+	TEST_CHECK((schemas == std::vector<uint64_t>{PING_SCHEMA}));
+	client->disconnect();
+	transport->conn->onSend = nullptr;
+}
+
+// ============================================================================
 // Stream receive buffers
 // ============================================================================
 
@@ -768,6 +987,10 @@ TEST_LIST = {
 	TEST(test_request_end_reaches_handler),
 	TEST(test_abandoned_request_is_not_run),
 	TEST(test_stream_context_ends_with_stream),
+	TEST(test_schema_encoding),
+	TEST(test_schema_mismatch_is_rejected),
+	TEST(test_stream_handler_error_has_plain_status),
+	TEST(test_client_sends_schema_until_accepted),
 	TEST(test_stream_queue_bounds_bytes),
 	TEST(test_stream_byte_limit_is_configurable),
 	TEST(test_registration_while_serving),
