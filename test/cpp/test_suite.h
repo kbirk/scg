@@ -17,6 +17,9 @@
 #endif
 
 #include <acutest.h>
+#ifdef _WIN32
+#include <tlhelp32.h>
+#endif
 
 #include "scg/serialize.h"
 #include "scg/server.h"
@@ -1936,8 +1939,24 @@ inline std::vector<uint8_t> oversizedOpenFrame() {
 	return streamFrameBytes(200, scg::rpc::STREAM_FRAME_OPEN, tail.bytes());
 }
 
-// currentThreadCount reads the process thread count (Linux /proc) for the leak test.
+// currentThreadCount returns the number of threads of this process (-1 if unknown).
 inline int currentThreadCount() {
+#ifdef _WIN32
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) {
+		return -1;
+	}
+	int count = 0;
+	THREADENTRY32 entry{};
+	entry.dwSize = sizeof(entry);
+	for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+		if (entry.th32OwnerProcessID == GetCurrentProcessId()) {
+			count++;
+		}
+	}
+	CloseHandle(snapshot);
+	return count;
+#else
 	std::ifstream f("/proc/self/status");
 	std::string line;
 	while (std::getline(f, line)) {
@@ -1950,6 +1969,7 @@ inline int currentThreadCount() {
 		}
 	}
 	return -1;
+#endif
 }
 
 inline void expectKeepaliveTimeout(pingpong::ChatClient& chatClient) {

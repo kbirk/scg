@@ -17,12 +17,12 @@ inline std::chrono::steady_clock::time_point deadlineAfter(std::chrono::millisec
 {
 	using clock = std::chrono::steady_clock;
 	if (timeout.count() <= 0) {
-		return clock::time_point::max();
+		return (clock::time_point::max)();
 	}
 	auto now = clock::now();
-	auto room = std::chrono::duration_cast<std::chrono::milliseconds>(clock::time_point::max() - now);
+	auto room = std::chrono::duration_cast<std::chrono::milliseconds>((clock::time_point::max)() - now);
 	if (timeout >= room) {
-		return clock::time_point::max();
+		return (clock::time_point::max)();
 	}
 	return now + std::chrono::duration_cast<clock::duration>(timeout);
 }
@@ -31,9 +31,9 @@ inline std::chrono::steady_clock::time_point deadlineAfter(std::chrono::millisec
 inline std::chrono::steady_clock::time_point addSaturating(std::chrono::steady_clock::time_point tp, std::chrono::milliseconds d)
 {
 	using clock = std::chrono::steady_clock;
-	auto room = std::chrono::duration_cast<std::chrono::milliseconds>(clock::time_point::max() - tp);
+	auto room = std::chrono::duration_cast<std::chrono::milliseconds>((clock::time_point::max)() - tp);
 	if (d >= room) {
-		return clock::time_point::max();
+		return (clock::time_point::max)();
 	}
 	return tp + std::chrono::duration_cast<clock::duration>(d);
 }

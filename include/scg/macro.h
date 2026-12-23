@@ -1,6 +1,9 @@
 #pragma once
 
 // Follow is some magic from: https://stackoverflow.com/questions/66556552/a-way-to-count-the-number-of-va-args-arguments-including-0-without-compile
+//
+// MSVC's default preprocessor passes __VA_ARGS__ on to another macro as a single
+// argument. Wrapping the call in SCG_EXPAND makes it split the arguments again.
 #define SCG_EXPAND(x) x
 
 #define SCG_CONCAT_(X,Y) X##Y
@@ -153,7 +156,7 @@
 
 // Serialize public fields
 #define SCG_SERIALIZABLE_PUBLIC(...) \
-	SCG_CONCAT(SCG_SERIALIZABLE_PUBLIC_IMPL_, SCG_HAS_COMMA(__VA_ARGS__))(__VA_ARGS__)
+	SCG_EXPAND(SCG_CONCAT(SCG_SERIALIZABLE_PUBLIC_IMPL_, SCG_HAS_COMMA(__VA_ARGS__))(__VA_ARGS__))
 
 #define SCG_SERIALIZABLE_PUBLIC_IMPL_0(ClassName) \
 \
@@ -187,7 +190,7 @@ static_assert(true, "")
 
 // Serialize private fields
 #define SCG_SERIALIZABLE_PRIVATE(...) \
-	SCG_CONCAT(SCG_SERIALIZABLE_PRIVATE_IMPL_, SCG_HAS_COMMA(__VA_ARGS__))(__VA_ARGS__)
+	SCG_EXPAND(SCG_CONCAT(SCG_SERIALIZABLE_PRIVATE_IMPL_, SCG_HAS_COMMA(__VA_ARGS__))(__VA_ARGS__))
 
 #define SCG_SERIALIZABLE_PRIVATE_IMPL_0(ClassName) \
 \
@@ -221,7 +224,7 @@ static_assert(true, "")
 
 // Serialize public fields with base class
 #define SCG_SERIALIZABLE_DERIVED_PUBLIC(...) \
-	SCG_CONCAT(SCG_SERIALIZABLE_DERIVED_PUBLIC_IMPL_, SCG_HAS_COMMA(SCG_GET_TAIL(__VA_ARGS__)))(__VA_ARGS__)
+	SCG_EXPAND(SCG_CONCAT(SCG_SERIALIZABLE_DERIVED_PUBLIC_IMPL_, SCG_HAS_COMMA(SCG_EXPAND(SCG_GET_TAIL(__VA_ARGS__))))(__VA_ARGS__))
 
 #define SCG_SERIALIZABLE_DERIVED_PUBLIC_IMPL_0(DerivedName, BaseName) \
 \
@@ -260,7 +263,7 @@ static_assert(true, "")
 
 // Serialize private fields with base class
 #define SCG_SERIALIZABLE_DERIVED_PRIVATE(...) \
-	SCG_CONCAT(SCG_SERIALIZABLE_DERIVED_PRIVATE_IMPL_, SCG_HAS_COMMA(SCG_GET_TAIL(__VA_ARGS__)))(__VA_ARGS__)
+	SCG_EXPAND(SCG_CONCAT(SCG_SERIALIZABLE_DERIVED_PRIVATE_IMPL_, SCG_HAS_COMMA(SCG_EXPAND(SCG_GET_TAIL(__VA_ARGS__))))(__VA_ARGS__))
 
 #define SCG_SERIALIZABLE_DERIVED_PRIVATE_IMPL_0(DerivedName, BaseName) \
 \

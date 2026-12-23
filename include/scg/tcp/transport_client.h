@@ -100,7 +100,7 @@ public:
 
 		pending_.add(st);
 		bool posted = io_.post([this, st, host, port, deadline, ioc]() {
-			if (deadline != std::chrono::steady_clock::time_point::max()) {
+			if (deadline != (std::chrono::steady_clock::time_point::max)()) {
 				st->timer.expires_at(deadline);
 				st->timer.async_wait([st](const std::error_code& ec) {
 					if (ec || st->done) {

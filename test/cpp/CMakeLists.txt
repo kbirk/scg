@@ -11,14 +11,27 @@ if(UNIX AND NOT APPLE)
 	set(LINUX TRUE)
 endif()
 
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17")
+if(MSVC)
+	# Configure with -DCMAKE_BUILD_TYPE=Release (or --config Release) and
+	# -DOPENSSL_ROOT_DIR=... if CMake does not find OpenSSL by itself.
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /std:c++17 /permissive- /EHsc /bigobj /utf-8")
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /W4 /WX /wd4100") # 4100: unused parameter
+	# The tests convert between integer sizes and reuse names freely.
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /wd4146 /wd4244 /wd4245 /wd4267 /wd4305 /wd4459")
+	string(REGEX REPLACE "[/-]DNDEBUG" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}") # some tests use assert
+	add_definitions(-D_WIN32_WINNT=0x0A00)
+	# The test framework includes windows.h, which otherwise conflicts with asio.
+	add_definitions(-DWIN32_LEAN_AND_MEAN -DNOMINMAX)
+else()
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17")
 
-# Warning pedantic flags for all
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Werror -Wpedantic -Wfatal-errors")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-unused-parameter")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g") # debug info
-set(CMAKE_ENABLE_EXPORTS ON) # enables -rdynamic to export symbols for stacktraces
+	# Warning pedantic flags for all
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Werror -Wpedantic -Wfatal-errors")
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-unused-parameter")
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2")
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g") # debug info
+	set(CMAKE_ENABLE_EXPORTS ON) # enables -rdynamic to export symbols for stacktraces
+endif()
 
 # Sanitizers: configure with e.g. -DSCG_SANITIZE=address,undefined or
 # -DSCG_SANITIZE=thread. On kernels with high ASLR entropy, run the binaries
@@ -86,6 +99,7 @@ foreach(header ${SCG_PUBLIC_HEADERS})
 	list(APPEND SCG_HEADER_CHECK_SOURCES "${check_src}")
 endforeach()
 add_library(header_self_contained OBJECT ${SCG_HEADER_CHECK_SOURCES})
+target_include_directories(header_self_contained SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
 
 # Generated Api / Fake seam tests (no networking)
 add_executable(api_fake_tests "api_fake_tests.cpp")

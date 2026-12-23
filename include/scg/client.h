@@ -343,7 +343,7 @@ protected:
 			}
 			if (connecting_) {
 				auto done = [this]() { return !connecting_; };
-				if (deadline == std::chrono::steady_clock::time_point::max()) {
+				if (deadline == (std::chrono::steady_clock::time_point::max)()) {
 					connectCv_.wait(lock, done);
 				} else if (!connectCv_.wait_until(lock, deadline, done)) {
 					return error::Error("Connection timed out");
