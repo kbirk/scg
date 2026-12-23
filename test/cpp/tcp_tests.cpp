@@ -6,6 +6,9 @@
 
 #include <fstream>
 #include <future>
+#include <map>
+#include <set>
+#include <sstream>
 #include "crash_handler.h"
 #include "fake_transport.h"
 #include "raw_socket.h"
@@ -364,7 +367,7 @@ void test_tcp_write_queue_bound() {
 	}
 	printf("threads: baseline=%d final=%d\n", baseline, final);
 	TEST_CHECK(final <= baseline); // the handler thread exited
-	TEST_CHECK(raw.waitClosed(3000));
+	TEST_CHECK(raw.waitClosed(500)); // at once: what the system still had to send is dropped
 	TEST_CHECK(pingOverTcp(port));
 	server->shutdown();
 }
@@ -424,6 +427,174 @@ void test_tcp_loop_state_contract() {
 		auto server = startTcpPingServer(19406);
 		server->shutdown();
 	}
+}
+
+namespace {
+
+// checkIoThreads runs a server transport without a server: it answers each message
+// with the thread it arrived on, so the test can see how connections are spread.
+void checkIoThreads(int port, size_t ioThreads, size_t expectedThreads,
+	std::function<std::shared_ptr<scg::rpc::ServerTransport>(size_t)> newServer,
+	std::function<std::shared_ptr<scg::rpc::ClientTransport>()> newClient) {
+	struct Peer {
+		std::shared_ptr<scg::rpc::Connection> conn;
+		std::mutex mu;
+		std::vector<std::string> replies;
+		std::atomic<bool> closed{false};
+	};
+	std::mutex mu;
+	std::vector<std::shared_ptr<scg::rpc::Connection>> accepted;
+	std::atomic<int> ended{0};
+	auto server = newServer(ioThreads);
+	server->setOnConnection([&](std::shared_ptr<scg::rpc::Connection> conn) {
+		std::weak_ptr<scg::rpc::Connection> weak = conn;
+		conn->setFailHandler([&](const scg::error::Error&) { ended++; });
+		conn->setCloseHandler([&]() { ended++; });
+		conn->setMessageHandler([weak](const std::vector<uint8_t>&) {
+			std::ostringstream id;
+			id << std::this_thread::get_id();
+			auto text = id.str();
+			if (auto c = weak.lock()) {
+				(void)c->send(std::vector<uint8_t>(text.begin(), text.end()));
+			}
+		});
+		std::lock_guard<std::mutex> lock(mu);
+		accepted.push_back(conn);
+	});
+
+	const size_t perThread = 3;
+	const int messages = 50;
+	// Twice, as a stopped transport can be started again.
+	for (int round = 0; round < 2; round++) {
+		ended = 0;
+		TEST_ASSERT(!server->startListening());
+		std::thread loop([&]() { server->runEventLoop(); });
+
+		std::vector<std::shared_ptr<scg::rpc::ClientTransport>> transports;
+		std::vector<std::unique_ptr<Peer>> peers;
+		for (size_t i = 0; i < perThread * expectedThreads; i++) {
+			auto transport = newClient();
+			auto [conn, err] = transport->connect();
+			TEST_ASSERT(!err);
+			auto peer = std::make_unique<Peer>();
+			auto p = peer.get();
+			p->conn = conn;
+			conn->setFailHandler([p](const scg::error::Error&) { p->closed = true; });
+			conn->setCloseHandler([p]() { p->closed = true; });
+			conn->setMessageHandler([p](const std::vector<uint8_t>& reply) {
+				std::lock_guard<std::mutex> lock(p->mu);
+				p->replies.emplace_back(reply.begin(), reply.end());
+			});
+			transports.push_back(transport);
+			peers.push_back(std::move(peer));
+		}
+		for (int m = 0; m < messages; m++) {
+			for (auto& p : peers) {
+				TEST_CHECK(!p->conn->send({1, 2, 3}));
+			}
+		}
+		std::map<std::string, size_t> connsOn;
+		for (auto& p : peers) {
+			TEST_CHECK(waitFor([&]() { std::lock_guard<std::mutex> lock(p->mu); return p->replies.size() == size_t(messages); }, 5000));
+			std::lock_guard<std::mutex> lock(p->mu);
+			std::set<std::string> threads(p->replies.begin(), p->replies.end());
+			TEST_CHECK(threads.size() == 1); // a connection stays on its thread
+			connsOn[*threads.begin()]++;
+		}
+		TEST_CHECK(connsOn.size() == expectedThreads);
+		TEST_MSG("port %d: %zu threads used, expected %zu", port, connsOn.size(), expectedThreads);
+		for (const auto& entry : connsOn) {
+			TEST_CHECK(entry.second == perThread);
+		}
+
+		// Stopping closes the connections of every thread and reports each of them.
+		server->stop();
+		loop.join();
+		TEST_CHECK(ended == int(peers.size()));
+		TEST_MSG("%d of %zu connections reported their end", ended.load(), peers.size());
+		for (auto& p : peers) {
+			TEST_CHECK(waitFor([&]() { return p->closed.load(); }, 3000));
+		}
+		for (auto& t : transports) {
+			t->shutdown();
+		}
+		std::lock_guard<std::mutex> lock(mu);
+		for (auto& weak : accepted) {
+			TEST_CHECK(weak.use_count() == 1); // nothing left queued holds it
+		}
+		accepted.clear();
+	}
+
+	// Stopping while clients are connecting neither hangs nor leaks a connection.
+	for (int round = 0; round < 15; round++) {
+		TEST_ASSERT(!server->startListening());
+		std::thread loop([&]() { server->runEventLoop(); });
+		std::vector<std::thread> clients;
+		for (int i = 0; i < 4; i++) {
+			clients.emplace_back([&]() {
+				for (int n = 0; n < 3; n++) {
+					auto transport = newClient();
+					auto [conn, err] = transport->connect();
+					if (!err) {
+						(void)conn->send({1});
+					}
+					transport->shutdown();
+				}
+			});
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(round % 5));
+		server->stop();
+		loop.join();
+		for (auto& c : clients) {
+			c.join();
+		}
+		std::lock_guard<std::mutex> lock(mu);
+		for (auto& conn : accepted) {
+			TEST_CHECK(conn.use_count() == 1);
+		}
+		accepted.clear();
+	}
+}
+
+} // namespace
+
+// Connections are spread evenly over the configured number of I/O threads, and
+// starting and stopping covers all of them.
+void test_tcp_io_threads() {
+	TEST_CHECK(scg::tcp::detail::ioThreadCount(0) >= 1 && scg::tcp::detail::ioThreadCount(0) <= 4);
+	TEST_CHECK(scg::tcp::detail::ioThreadCount(7) == 7);
+	for (size_t ioThreads : {size_t(1), size_t(3)}) {
+		checkIoThreads(19413, ioThreads, ioThreads,
+			[](size_t n) {
+				scg::tcp::ServerTransportConfig c;
+				c.port = 19413;
+				c.ioThreads = n;
+				return std::make_shared<scg::tcp::ServerTransportTCP>(c);
+			},
+			[]() {
+				scg::tcp::ClientTransportConfig c;
+				c.host = "127.0.0.1";
+				c.port = 19413;
+				return std::make_shared<scg::tcp::ClientTransportTCP>(c);
+			});
+	}
+	checkIoThreads(19414, 3, 3,
+		[](size_t n) {
+			scg::tcp::ServerTransportTLSConfig c;
+			c.port = 19414;
+			c.certFile = "../../server.crt";
+			c.keyFile = "../../server.key";
+			c.ioThreads = n;
+			return std::make_shared<scg::tcp::ServerTransportTCPTLS>(c);
+		},
+		[]() {
+			scg::tcp::ClientTransportTLSConfig c;
+			c.host = "127.0.0.1";
+			c.port = 19414;
+			c.verifyPeer = false;
+			c.connectTimeout = std::chrono::milliseconds(2000);
+			return std::make_shared<scg::tcp::ClientTransportTCPTLS>(c);
+		});
 }
 
 namespace {
@@ -806,6 +977,7 @@ TEST_LIST = {
 	TEST(test_tcp_write_queue_bound),
 	TEST(test_tcp_connect_timeout_zero_and_max),
 	TEST(test_tcp_loop_state_contract),
+	TEST(test_tcp_io_threads),
 	TEST(test_tcp_body_allocation),
 	TEST(test_tcp_stream_handle_after_return),
 	TEST(test_tcp_stream_id_reuse),

@@ -36,8 +36,8 @@ namespace detail {
 struct TlsStreamOps {
 	static asio::ip::tcp::socket& lowest(asio::ssl::stream<asio::ip::tcp::socket>& s) { return s.next_layer(); }
 
-	// Small frames are coalesced into one buffer so header and payload share a
-	// TLS record; large frames use a gathered write (no payload copy).
+	// Each buffer of a gathered write becomes a TLS record of its own, so all but
+	// large frames are copied into one.
 	static constexpr size_t coalesceLimit = 64u << 10;
 
 	// A peer that closes without close_notify (stream_truncated) at a frame

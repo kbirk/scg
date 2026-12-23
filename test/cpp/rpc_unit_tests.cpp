@@ -3,6 +3,7 @@
 
 #include "fake_transport.h"
 
+#include "scg/tcp/connection.h"
 #include "scg/worker_pool.h"
 
 #include <deque>
@@ -519,6 +520,244 @@ void test_registration_while_serving() {
 	TEST_CHECK(served > 0);
 }
 
+// ============================================================================
+// TCP framing
+// ============================================================================
+
+namespace {
+
+// ScriptedStream stands in for a socket: the test completes each read and write,
+// so it sees how frames are grouped.
+struct ScriptedStream {
+	using executor_type = asio::io_context::executor_type;
+	using lowest_layer_type = asio::ip::tcp::socket;
+
+	struct Script {
+		std::vector<std::vector<uint8_t>> writes; // one entry per write operation
+		std::function<void()> finishWrite;
+		std::function<size_t(const std::vector<uint8_t>&)> feed; // completes the pending read
+		size_t readSize = 0;                                     // the room it offered
+	};
+
+	ScriptedStream(asio::io_context& io, std::shared_ptr<Script> s) : socket(io), script(std::move(s)) {}
+	executor_type get_executor() { return static_cast<asio::io_context&>(socket.get_executor().context()).get_executor(); }
+
+	template <typename Buffers, typename Handler>
+	void async_write_some(const Buffers& buffers, Handler&& handler) {
+		std::vector<uint8_t> bytes;
+		for (auto it = asio::buffer_sequence_begin(buffers); it != asio::buffer_sequence_end(buffers); ++it) {
+			asio::const_buffer b(*it);
+			auto p = static_cast<const uint8_t*>(b.data());
+			bytes.insert(bytes.end(), p, p + b.size());
+		}
+		size_t size = bytes.size();
+		script->writes.push_back(std::move(bytes));
+		auto h = std::make_shared<std::decay_t<Handler>>(std::forward<Handler>(handler));
+		auto executor = asio::get_associated_executor(*h, get_executor());
+		script->finishWrite = [h, size, executor]() {
+			asio::post(executor, [h, size]() { (*h)(std::error_code(), size); });
+		};
+	}
+
+	template <typename Buffers, typename Handler>
+	void async_read_some(const Buffers& buffers, Handler&& handler) {
+		asio::mutable_buffer room(*asio::buffer_sequence_begin(buffers));
+		script->readSize = room.size();
+		auto h = std::make_shared<std::decay_t<Handler>>(std::forward<Handler>(handler));
+		auto executor = asio::get_associated_executor(*h, get_executor());
+		script->feed = [h, room, executor](const std::vector<uint8_t>& data) {
+			size_t n = (std::min)(room.size(), data.size());
+			if (n > 0) {
+				std::memcpy(room.data(), data.data(), n);
+			}
+			asio::post(executor, [h, n]() { (*h)(std::error_code(), n); });
+			return n;
+		};
+	}
+
+	asio::ip::tcp::socket socket;
+	std::shared_ptr<Script> script;
+};
+
+struct ScriptedOps {
+	static asio::ip::tcp::socket& lowest(ScriptedStream& s) { return s.socket; }
+	static constexpr size_t coalesceLimit = scg::tcp::detail::PlainStreamOps::coalesceLimit;
+	static bool isCleanEof(const asio::error_code& ec) { return ec == asio::error::eof; }
+	template <typename Conn>
+	static void finishClose(const std::shared_ptr<Conn>& self) { self->closeLowestNow(); }
+};
+
+struct ScriptedConnection {
+	using Conn = scg::tcp::detail::StreamConnection<ScriptedStream, ScriptedOps>;
+
+	explicit ScriptedConnection(uint32_t maxRecv = 0)
+		: conn(std::make_shared<Conn>(ScriptedStream(*io, script), 0, maxRecv, io, 0)) {}
+	~ScriptedConnection() {
+		// The operations still pending hold the connection, which holds the script.
+		script->finishWrite = nullptr;
+		script->feed = nullptr;
+	}
+	void run() {
+		io->restart();
+		io->poll();
+	}
+	std::shared_ptr<asio::io_context> io = std::make_shared<asio::io_context>();
+	std::shared_ptr<ScriptedStream::Script> script = std::make_shared<ScriptedStream::Script>();
+	std::shared_ptr<Conn> conn;
+};
+
+std::vector<uint8_t> frameOf(size_t size, uint8_t seed) {
+	std::vector<uint8_t> payload(size);
+	for (size_t i = 0; i < size; i++) {
+		payload[i] = static_cast<uint8_t>(seed + i * 7 + i / 251);
+	}
+	return payload;
+}
+
+void appendFramed(std::vector<uint8_t>& out, const std::vector<uint8_t>& payload) {
+	auto len = static_cast<uint32_t>(payload.size());
+	for (int shift = 24; shift >= 0; shift -= 8) {
+		out.push_back(static_cast<uint8_t>(len >> shift));
+	}
+	out.insert(out.end(), payload.begin(), payload.end());
+}
+
+} // namespace
+
+// Frames sent while a write is under way go out together in the next, in order
+// and unchanged, whatever their sizes.
+void test_tcp_combines_queued_writes() {
+	ScriptedConnection c;
+	auto& writes = c.script->writes;
+
+	std::vector<uint8_t> first;
+	appendFramed(first, frameOf(10, 1));
+	c.conn->sendOwned(frameOf(10, 1));
+	c.run();
+	TEST_CHECK(writes.size() == 1 && writes[0] == first);
+
+	std::vector<uint8_t> second;
+	for (int i = 0; i < 500; i++) {
+		auto payload = frameOf(size_t(i % 90), static_cast<uint8_t>(i));
+		appendFramed(second, payload);
+		c.conn->sendOwned(std::move(payload));
+	}
+	c.run();
+	TEST_CHECK(writes.size() == 1); // one at a time
+	c.script->finishWrite();
+	c.run();
+	TEST_CHECK(writes.size() == 2 && writes[1] == second);
+	TEST_MSG("%zu writes", writes.size());
+	c.script->finishWrite();
+	c.run();
+	TEST_CHECK(writes.size() == 2);
+
+	// Payloads on both sides of the copy limit, an empty one, and more large ones
+	// than a single write takes.
+	std::vector<uint8_t> expected;
+	const size_t limit = ScriptedOps::coalesceLimit;
+	std::vector<size_t> sizes = {0, 1, limit - 1, limit, limit + 1, 3, 0, 100000, 5, 300000, 7};
+	sizes.insert(sizes.end(), 100, limit + 1);
+	for (size_t size : sizes) {
+		appendFramed(expected, frameOf(size, static_cast<uint8_t>(size)));
+		c.conn->sendOwned(frameOf(size, static_cast<uint8_t>(size)));
+	}
+	c.run();
+	size_t done = 2;
+	std::vector<uint8_t> got;
+	while (done < writes.size()) {
+		got.insert(got.end(), writes[done].begin(), writes[done].end());
+		done++;
+		c.script->finishWrite();
+		c.run();
+	}
+	TEST_CHECK(got == expected);
+	TEST_CHECK(done - 2 <= 2 * (expected.size() / 65536 + 1)); // asio writes up to 64 KiB at a time
+	TEST_MSG("%zu writes for %zu frames", done - 2, sizes.size());
+
+	// An idle connection writes the next frame at once, and close() lets what is
+	// queued go out first.
+	c.conn->sendOwned(frameOf(4, 9));
+	c.conn->sendOwned(frameOf(5, 9));
+	c.conn->close();
+	c.run();
+	TEST_CHECK(writes.size() == done + 1 && writes.back().size() == 4 + 4 + 4 + 5);
+	c.script->finishWrite();
+	c.run();
+	TEST_CHECK(c.conn->sendOwned(frameOf(1, 1)) != nullptr);
+}
+
+// Frames arrive intact and in order however the bytes are split between reads.
+void test_tcp_reads_frames_from_any_split() {
+	const size_t small = scg::tcp::detail::MIN_READ_BUFFER;
+	const size_t large = scg::tcp::detail::MAX_READ_BUFFER;
+	std::vector<size_t> sizes = {0, 1, 2, 100, 0, 0, small - 5, small - 4, small - 3, small, 50, 2 * small - 4, 2 * small,
+		large - 5, large - 4, large - 3, 7, 5 * large, 1};
+	sizes.insert(sizes.end(), 300, 20);
+	std::vector<uint8_t> bytes;
+	for (size_t i = 0; i < sizes.size(); i++) {
+		appendFramed(bytes, frameOf(sizes[i], static_cast<uint8_t>(i)));
+	}
+
+	uint32_t rng = 12345;
+	auto random = [&rng](uint32_t bound) {
+		rng = rng * 1664525u + 1013904223u;
+		return (rng >> 8) % bound;
+	};
+	const std::vector<std::pair<const char*, std::function<size_t()>>> splits = {
+		{"as much as fits", []() { return size_t(1) << 30; }},
+		{"up to 9 bytes", [&]() { return size_t(1 + random(9)); }},
+		{"up to 10000 bytes", [&]() { return size_t(1 + random(10000)); }},
+		{"4099 bytes", []() { return size_t(4099); }},
+	};
+	for (const auto& split : splits) {
+		ScriptedConnection c;
+		size_t received = 0;
+		size_t wrong = 0;
+		c.conn->setOwnedMessageHandler([&](std::vector<uint8_t>&& frame) {
+			if (received >= sizes.size() || frame != frameOf(sizes[received], static_cast<uint8_t>(received))) {
+				wrong++;
+			}
+			received++;
+		});
+		c.run();
+		size_t pos = 0;
+		size_t reads = 0;
+		size_t stalled = 0;
+		while (pos < bytes.size() && stalled < 2) {
+			size_t n = (std::min)(split.second(), bytes.size() - pos);
+			size_t taken = c.script->feed(std::vector<uint8_t>(bytes.begin() + pos, bytes.begin() + pos + n));
+			stalled = taken == 0 ? stalled + 1 : 0;
+			pos += taken;
+			reads++;
+			c.run();
+		}
+		TEST_CHECK(received == sizes.size() && wrong == 0);
+		TEST_MSG("%s: %zu of %zu frames, %zu wrong", split.first, received, sizes.size(), wrong);
+		if (split.first == splits[0].first) {
+			TEST_CHECK(reads < 40); // many frames per read
+			TEST_MSG("%zu reads", reads);
+		}
+		c.conn->closeNow();
+	}
+
+	// The limit applies to every frame, wherever it is in the buffer.
+	ScriptedConnection c(100);
+	std::vector<size_t> got;
+	std::string failure;
+	c.conn->setFailHandler([&](const scg::error::Error& err) { failure = err.message(); });
+	c.conn->setOwnedMessageHandler([&](std::vector<uint8_t>&& frame) { got.push_back(frame.size()); });
+	c.run();
+	std::vector<uint8_t> limited;
+	for (size_t size : {size_t(100), size_t(101), size_t(1)}) {
+		appendFramed(limited, frameOf(size, 0));
+	}
+	c.script->feed(limited);
+	c.run();
+	TEST_CHECK((got == std::vector<size_t>{100}));
+	TEST_CHECK(contains(failure, "exceeds receive limit"));
+}
+
 // helper method to reduce redundant test typing
 #define TEST(x) {#x, x}
 
@@ -532,5 +771,7 @@ TEST_LIST = {
 	TEST(test_stream_queue_bounds_bytes),
 	TEST(test_stream_byte_limit_is_configurable),
 	TEST(test_registration_while_serving),
+	TEST(test_tcp_combines_queued_writes),
+	TEST(test_tcp_reads_frames_from_any_split),
 	{ NULL, NULL }
 };

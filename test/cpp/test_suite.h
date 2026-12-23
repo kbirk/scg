@@ -2694,7 +2694,11 @@ inline void runConnectionLeakTest(TestContext& ctx) {
 		client->disconnect();
 	};
 
-	cycle();
+	// The first connection on each of the server's I/O threads sets it up, which
+	// takes a few descriptors; there are at most 4 threads by default.
+	for (int i = 0; i < 8; i++) {
+		cycle();
+	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(300));
 	int fdsBefore = currentFdCount();
 	int threadsBefore = currentThreadCount();
